@@ -322,6 +322,13 @@ try:
 	line_thickness = int(config['DEFAULT'].get('line_thickness', '1'))
 	font_size = float(config['DEFAULT'].get('font_size', '0.5'))
 	frame_skip = int(config['DEFAULT'].get('frame_skip', '0'))
+	contrastive_learning = config['DEFAULT'].get('contrastive_learning', 'false').lower() == 'true'
+	contrastive_n_individuals = int(config['DEFAULT'].get('contrastive_n_individuals', '2'))
+	contrastive_parent_value = config['DEFAULT'].get('contrastive_parent', '').strip()
+	contrastive_parent = (
+		resolve_project_path(contrastive_parent_value, '') if contrastive_parent_value else ''
+	)
+	contrastive_epochs = int(config['DEFAULT'].get('contrastive_epochs', '20'))
 
 	process_noise_pos_ratio = float(config['kalman'].get('process_noise_pos_ratio', '0.05'))
 	process_noise_vel_ratio = float(config['kalman'].get('process_noise_vel_ratio', '0.1'))
@@ -757,6 +764,16 @@ def process_video(file):
 		csv_header += ["angle_deg", "width", "length"]
 	csv_writer.writerow(csv_header)
 
+	manifest_file = None
+	manifest_writer = None
+	manifest_path = os.path.join(output_folder, base + "_crop_manifest.csv")
+	if contrastive_learning:
+		manifest_file = open(manifest_path, 'w', newline='', encoding='utf-8')
+		manifest_writer = csv.writer(manifest_file)
+		manifest_writer.writerow([
+			"source_video", "frame", "track_id", "x1", "y1", "x2", "y2"
+		])
+
 	print(f"Processing video: {file}")
 	print('Initialising')
 	current_frame = 0
@@ -1118,6 +1135,14 @@ def process_video(file):
 					else:
 						csv_row += ['', '', '']
 				csv_writer.writerow(csv_row)
+				if manifest_writer is not None:
+					# Detection coordinates are in the scaled processing frame; identity
+					# crops are read from the original source video.
+					manifest_writer.writerow([
+						os.path.abspath(file), frame_idx, tid,
+						int(round(x1 / scale_factor)), int(round(y1 / scale_factor)),
+						int(round(x2 / scale_factor)), int(round(y2 / scale_factor)),
+					])
 
 
 			# ~ # print frame number
@@ -1149,7 +1174,21 @@ def process_video(file):
 	cap.release()
 	writer.release()
 	csv_file.close()
+	if manifest_file is not None:
+		manifest_file.close()
 	print(f"Done processing {base} | {current_fps:.1f} FPS")
+
+	if contrastive_learning:
+		from contrastive_identity import run_contrastive
+		contrastive_output = os.path.join(output_folder, base + "_contrastive")
+		print(f"Starting contrastive identity learning for {base}", flush=True)
+		run_contrastive(
+			manifest_path,
+			contrastive_output,
+			contrastive_n_individuals,
+			parent_checkpoint=contrastive_parent,
+			epochs=contrastive_epochs,
+		)
 
 if __name__ == '__main__':
 	for vid in glob.glob(os.path.join(input_folder, "*.*")):

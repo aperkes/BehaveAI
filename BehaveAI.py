@@ -298,6 +298,11 @@ secondary_static_classes = 0
 secondary_static_colors = 0
 secondary_static_hotkeys = 0
 
+# Optional contrastive identity learning
+contrastive_learning = false
+contrastive_n_individuals = 2
+contrastive_parent =
+
 """
 
 			ini_path.write_text(ini_template)

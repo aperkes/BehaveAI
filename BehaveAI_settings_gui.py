@@ -425,6 +425,9 @@ class SettingsEditorApp(tk.Tk):
 		self.clips_dir_var = tk.StringVar()
 		self.input_dir_var = tk.StringVar()
 		self.output_dir_var = tk.StringVar()
+		self.contrastive_enabled_var = tk.BooleanVar(value=False)
+		self.contrastive_n_individuals_var = tk.IntVar(value=2)
+		self.contrastive_parent_var = tk.StringVar()
 
 		self.cfg = configparser.ConfigParser()
 		self.cfg.optionxform = str  # preserve case
@@ -803,7 +806,43 @@ class SettingsEditorApp(tk.Tk):
 		self.kalman_meas_var = tk.DoubleVar(value=0.1)
 		ttk.Entry(tab4, textvariable=self.kalman_meas_var).grid(row=8, column=1, sticky='w', padx=8)
 
-		# TAB 5: Display
+		# TAB 5: Contrastive identity learning
+		tab_contrastive = ttk.Frame(notebook)
+		notebook.add(tab_contrastive, text='Contrastive learning')
+		ttk.Checkbutton(
+			tab_contrastive, text='Enable contrastive identity learning',
+			variable=self.contrastive_enabled_var,
+			command=self._on_contrastive_changed,
+		).grid(row=0, column=0, columnspan=3, sticky='w', padx=8, pady=(8, 0))
+
+		self.contrastive_count_label = ttk.Label(tab_contrastive, text='Number of individuals')
+		self.contrastive_count_label.grid(row=1, column=0, sticky='w', padx=8, pady=(10, 0))
+		self.contrastive_count_spinbox = ttk.Spinbox(
+			tab_contrastive, from_=2, to=10000,
+			textvariable=self.contrastive_n_individuals_var, width=8,
+			command=self._set_dirty,
+		)
+		self.contrastive_count_spinbox.grid(row=1, column=1, sticky='w', padx=8, pady=(10, 0))
+
+		self.contrastive_parent_label = ttk.Label(
+			tab_contrastive, text='Parent checkpoint (optional)')
+		self.contrastive_parent_label.grid(row=2, column=0, sticky='w', padx=8, pady=(10, 0))
+		self.contrastive_parent_entry = ttk.Entry(
+			tab_contrastive, textvariable=self.contrastive_parent_var, width=52)
+		self.contrastive_parent_entry.grid(row=2, column=1, sticky='we', padx=8, pady=(10, 0))
+		self.contrastive_parent_button = ttk.Button(
+			tab_contrastive, text='Select…', command=self._browse_contrastive_parent)
+		self.contrastive_parent_button.grid(row=2, column=2, padx=8, pady=(10, 0))
+		ttk.Label(
+			tab_contrastive,
+			text='The parent model initializes each child video before fine-tuning.',
+			wraplength=580,
+		).grid(row=3, column=0, columnspan=3, sticky='w', padx=8, pady=(8, 0))
+		tab_contrastive.columnconfigure(1, weight=1)
+		self.contrastive_parent_var.trace_add('write', lambda *a: self._set_dirty())
+		self._update_contrastive_controls()
+
+		# TAB 6: Display
 		tab5 = ttk.Frame(notebook)
 		notebook.add(tab5, text='Display Settings')
 
@@ -940,6 +979,14 @@ class SettingsEditorApp(tk.Tk):
 		self.iou_var.set(float(d.get('iou_thresh', fallback='0.4')))
 		self.merge_aware_var.set(self._str_to_bool(d.get('merge_aware', fallback='true')))
 
+		# contrastive learning remains opt-in for existing settings files
+		self.contrastive_enabled_var.set(
+			self._str_to_bool(d.get('contrastive_learning', fallback='false')))
+		self.contrastive_n_individuals_var.set(
+			int(d.get('contrastive_n_individuals', fallback='2')))
+		self.contrastive_parent_var.set(d.get('contrastive_parent', fallback=''))
+		self._update_contrastive_controls()
+
 		if 'kalman' in self.cfg:
 			ksec = self.cfg['kalman']
 			self.kalman_pos_var.set(float(ksec.get('process_noise_pos_ratio', fallback='0.05')))
@@ -958,6 +1005,28 @@ class SettingsEditorApp(tk.Tk):
 		if s is None:
 			return False
 		return str(s).lower() in ('1', 'true', 'yes', 'on')
+
+	def _browse_contrastive_parent(self):
+		path = filedialog.askopenfilename(
+			initialdir=os.path.dirname(self.contrastive_parent_var.get()) or self.project_dir,
+			title='Select parent contrastive checkpoint',
+			filetypes=[('PyTorch checkpoint', '*.pt'), ('All files', '*.*')],
+		)
+		if path:
+			self.contrastive_parent_var.set(path)
+
+	def _on_contrastive_changed(self):
+		self._update_contrastive_controls()
+		self._set_dirty()
+
+	def _update_contrastive_controls(self):
+		state = 'normal' if self.contrastive_enabled_var.get() else 'disabled'
+		for widget in (
+			self.contrastive_count_label, self.contrastive_count_spinbox,
+			self.contrastive_parent_label, self.contrastive_parent_entry,
+			self.contrastive_parent_button,
+		):
+			widget.configure(state=state)
 
 	# ----------------------- YAML writer -----------------------
 
@@ -1155,6 +1224,26 @@ class SettingsEditorApp(tk.Tk):
 
 	def on_save(self):
 		# ---- validation ----
+		if self.contrastive_enabled_var.get():
+			try:
+				n_individuals = self.contrastive_n_individuals_var.get()
+			except tk.TclError:
+				messagebox.showwarning(
+					'Invalid contrastive settings',
+					'Number of individuals must be a whole number.')
+				return
+			if n_individuals < 2:
+				messagebox.showwarning(
+					'Invalid contrastive settings',
+					'Contrastive learning requires at least two individuals.')
+				return
+			parent = self.contrastive_parent_var.get().strip()
+			if parent and not os.path.isfile(parent):
+				messagebox.showwarning(
+					'Invalid contrastive settings',
+					f'Parent checkpoint was not found:\n{parent}')
+				return
+
 		hotkey_errors = self._validate_hotkeys()
 		if hotkey_errors:
 			messagebox.showwarning(
@@ -1254,6 +1343,11 @@ class SettingsEditorApp(tk.Tk):
 		new_default['centroid_merge_ratio'] = str(self.centroid_merge_var.get())
 		new_default['iou_thresh'] = str(self.iou_var.get())
 		new_default['merge_aware'] = str(self.merge_aware_var.get()).lower()
+
+		# contrastive identity learning
+		new_default['contrastive_learning'] = str(self.contrastive_enabled_var.get()).lower()
+		new_default['contrastive_n_individuals'] = str(self.contrastive_n_individuals_var.get())
+		new_default['contrastive_parent'] = self.contrastive_parent_var.get().strip()
 
 		# ---- write kalman section (unchanged logic) ----
 		if 'kalman' not in self.cfg:
