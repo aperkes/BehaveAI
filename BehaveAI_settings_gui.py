@@ -430,8 +430,9 @@ class SettingsEditorApp(tk.Tk):
 		self.contrastive_parent_var = tk.StringVar()
 		self.contrastive_allow_duplicates_var = tk.BooleanVar(value=False)
 		self.contrastive_omit_overlay_identities_var = tk.BooleanVar(value=False)
-		self.contrastive_max_crops_var = tk.IntVar(value=25000)
+		self.contrastive_max_crops_var = tk.IntVar(value=250000)
 		self.contrastive_use_rgb_var = tk.BooleanVar(value=False)
+		self.contrastive_epochs_var = tk.IntVar(value=30)
 
 		self.cfg = configparser.ConfigParser()
 		self.cfg.optionxform = str  # preserve case
@@ -886,6 +887,17 @@ class SettingsEditorApp(tk.Tk):
 		)
 		self.contrastive_use_rgb_check.grid(
 			row=8, column=0, columnspan=3, sticky='w', padx=8, pady=(12, 0))
+		self.contrastive_epochs_label = ttk.Label(
+			tab_contrastive, text='Training epochs')
+		self.contrastive_epochs_label.grid(
+			row=9, column=0, sticky='w', padx=8, pady=(12, 0))
+		self.contrastive_epochs_spinbox = ttk.Spinbox(
+			tab_contrastive, from_=1, to=10000,
+			textvariable=self.contrastive_epochs_var, width=8,
+			command=self._set_dirty,
+		)
+		self.contrastive_epochs_spinbox.grid(
+			row=9, column=1, sticky='w', padx=8, pady=(12, 0))
 		tab_contrastive.columnconfigure(1, weight=1)
 		self.contrastive_parent_var.trace_add('write', lambda *a: self._set_dirty())
 		self._update_contrastive_controls()
@@ -1050,9 +1062,11 @@ class SettingsEditorApp(tk.Tk):
 		self.contrastive_omit_overlay_identities_var.set(self._str_to_bool(
 			d.get('contrastive_omit_identities_from_overlay', fallback='false')))
 		self.contrastive_max_crops_var.set(
-			int(d.get('contrastive_max_crops', fallback='25000')))
+			int(d.get('contrastive_max_crops', fallback='250000')))
 		self.contrastive_use_rgb_var.set(self._str_to_bool(
 			d.get('contrastive_use_rgb', fallback='false')))
+		self.contrastive_epochs_var.set(
+			int(d.get('contrastive_epochs', fallback='30')))
 		self._update_contrastive_controls()
 
 		if 'kalman' in self.cfg:
@@ -1096,6 +1110,7 @@ class SettingsEditorApp(tk.Tk):
 			self.contrastive_omit_overlay_identities_check,
 			self.contrastive_max_crops_label, self.contrastive_max_crops_spinbox,
 			self.contrastive_use_rgb_check,
+			self.contrastive_epochs_label, self.contrastive_epochs_spinbox,
 		):
 			widget.configure(state=state)
 
@@ -1331,6 +1346,18 @@ class SettingsEditorApp(tk.Tk):
 					'Invalid contrastive settings',
 					'Maximum representative crops cannot be negative.')
 				return
+			try:
+				epochs = self.contrastive_epochs_var.get()
+			except tk.TclError:
+				messagebox.showwarning(
+					'Invalid contrastive settings',
+					'Training epochs must be a whole number.')
+				return
+			if epochs < 1:
+				messagebox.showwarning(
+					'Invalid contrastive settings',
+					'Training epochs must be at least 1.')
+				return
 			parent = self.contrastive_parent_var.get().strip()
 			if parent and not os.path.isfile(parent):
 				messagebox.showwarning(
@@ -1451,6 +1478,7 @@ class SettingsEditorApp(tk.Tk):
 		new_default['contrastive_max_crops'] = str(self.contrastive_max_crops_var.get())
 		new_default['contrastive_use_rgb'] = str(
 			self.contrastive_use_rgb_var.get()).lower()
+		new_default['contrastive_epochs'] = str(self.contrastive_epochs_var.get())
 
 		# ---- write kalman section (unchanged logic) ----
 		if 'kalman' not in self.cfg:

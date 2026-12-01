@@ -371,13 +371,13 @@ try:
 		'contrastive_allow_duplicate_assignments', 'false').lower() == 'true'
 	contrastive_omit_identities_from_overlay = config['DEFAULT'].get(
 		'contrastive_omit_identities_from_overlay', 'false').lower() == 'true'
-	contrastive_max_crops = int(config['DEFAULT'].get('contrastive_max_crops', '25000'))
+	contrastive_max_crops = int(config['DEFAULT'].get('contrastive_max_crops', '250000'))
 	contrastive_use_rgb = config['DEFAULT'].get('contrastive_use_rgb', 'false').lower() == 'true'
 	contrastive_parent_value = config['DEFAULT'].get('contrastive_parent', '').strip()
 	contrastive_parent = (
 		resolve_project_path(contrastive_parent_value, '') if contrastive_parent_value else ''
 	)
-	contrastive_epochs = int(config['DEFAULT'].get('contrastive_epochs', '20'))
+	contrastive_epochs = int(config['DEFAULT'].get('contrastive_epochs', '30'))
 
 	process_noise_pos_ratio = float(config['kalman'].get('process_noise_pos_ratio', '0.05'))
 	process_noise_vel_ratio = float(config['kalman'].get('process_noise_vel_ratio', '0.1'))
@@ -842,7 +842,8 @@ def process_video(file, make_vid=False):
 		manifest_file = open(manifest_path, 'w', newline='', encoding='utf-8')
 		manifest_writer = csv.writer(manifest_file)
 		manifest_writer.writerow([
-			"source_video", "frame", "overlay_frame", "track_id", "x1", "y1", "x2", "y2"
+			"source_video", "frame", "overlay_frame", "frame_step",
+			"track_id", "x1", "y1", "x2", "y2"
 		])
 
 	print(f"Processing video: {file}")
@@ -1188,7 +1189,8 @@ def process_video(file, make_vid=False):
 					# Detection coordinates are in the scaled processing frame; identity
 					# crops are read from the original source video.
 					manifest_writer.writerow([
-						os.path.abspath(file), frame_idx, current_frame + 1, tid,
+						os.path.abspath(file), frame_idx, current_frame + 1,
+						frame_skip + 1, tid,
 						int(round(x1 / scale_factor)), int(round(y1 / scale_factor)),
 						int(round(x2 / scale_factor)), int(round(y2 / scale_factor)),
 					])
