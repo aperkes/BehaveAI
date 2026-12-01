@@ -133,8 +133,15 @@ def _load_crops(rows, selected_indices):
 		row = rows[index]
 		by_video[os.path.abspath(row['source_video'])][int(row['frame'])].append(index)
 
+	total_frames = sum(len(indices_by_frame) for indices_by_frame in by_video.values())
+	completed_frames = 0
+	progress_interval = max(1, total_frames // 10)
 	crops = {}
 	for video, indices_by_frame in by_video.items():
+		print(
+			f'  Decoding {len(indices_by_frame)} sampled frames from {os.path.basename(video)}',
+			flush=True,
+		)
 		capture = cv2.VideoCapture(video)
 		if not capture.isOpened():
 			raise RuntimeError(f'Could not open source video: {video}')
@@ -154,6 +161,13 @@ def _load_crops(rows, selected_indices):
 					raise ValueError(f'Invalid crop at manifest row {index + 2}.')
 				array = _letterbox(frame[y1:y2, x1:x2])
 				crops[index] = torch.from_numpy(array.transpose(2, 0, 1).copy()).float().div_(255)
+			completed_frames += 1
+			if completed_frames % progress_interval == 0 or completed_frames == total_frames:
+				print(
+					f'  {completed_frames}/{total_frames} sampled frames decoded '
+					f'({100 * completed_frames / total_frames:.0f}%)',
+					flush=True,
+				)
 		capture.release()
 	if set(crops) != selected:
 		raise RuntimeError('Not all selected identity crops could be decoded.')
@@ -186,10 +200,15 @@ def _train(model, crops, indices_by_track, negative_pairs, device, epochs, batch
 				 for track, indices in indices_by_track.items()}
 	optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
 	steps = max(10, min(200, len(crops) // max(1, batch_size)))
+	print(
+		f'Training contrastive encoder: {epochs} epochs, {steps} batches/epoch, '
+		f'batch size {batch_size}',
+		flush=True,
+	)
 	model.train()
 	for epoch in range(epochs):
 		running_loss = 0.0
-		for _ in range(steps):
+		for step in range(steps):
 			first, second, targets = [], [], []
 			positive_count = batch_size // 2
 			for _ in range(positive_count):
@@ -212,14 +231,21 @@ def _train(model, crops, indices_by_track, negative_pairs, device, epochs, batch
 			loss.backward()
 			optimizer.step()
 			running_loss += float(loss.detach())
+			if (step + 1) % max(1, steps // 5) == 0 or step + 1 == steps:
+				print(
+					f'  epoch {epoch + 1}/{epochs}, batch {step + 1}/{steps}: '
+					f'loss {running_loss / (step + 1):.4f}',
+					flush=True,
+				)
 		print(f'Contrastive epoch {epoch + 1}/{epochs}: loss {running_loss / steps:.4f}', flush=True)
 
 
 def _track_embeddings(model, crops, indices_by_track, device, batch_size):
 	model.eval()
 	result = {}
+	total_tracks = len(indices_by_track)
 	with torch.no_grad():
-		for track, indices in indices_by_track.items():
+		for track_number, (track, indices) in enumerate(indices_by_track.items(), start=1):
 			indices = [index for index in indices if index in crops]
 			vectors = []
 			for start in range(0, len(indices), batch_size):
@@ -227,10 +253,16 @@ def _track_embeddings(model, crops, indices_by_track, device, batch_size):
 				vectors.append(model(batch).cpu().numpy())
 			mean = np.concatenate(vectors).mean(axis=0)
 			result[track] = mean / max(np.linalg.norm(mean), 1e-12)
+			if track_number % max(1, total_tracks // 10) == 0 or track_number == total_tracks:
+				print(
+					f'  {track_number}/{total_tracks} track embeddings computed '
+					f'({100 * track_number / total_tracks:.0f}%)',
+					flush=True,
+				)
 	return result
 
 
-def _kmeans(vectors, clusters, rng, iterations=100):
+def _initial_centers(vectors, clusters, rng):
 	if len(vectors) < clusters:
 		raise ValueError(
 			f'Found only {len(vectors)} usable tracks for {clusters} requested individuals.'
@@ -244,12 +276,60 @@ def _kmeans(vectors, clusters, rng, iterations=100):
 			centers.append(vectors[rng.randrange(len(vectors))])
 		else:
 			centers.append(vectors[rng.choices(range(len(vectors)), weights=distances, k=1)[0]])
-	centers = np.stack(centers)
+	return np.stack(centers)
+
+
+def _squared_distances(vectors, centers):
+	return np.sum((vectors[:, None, :] - centers[None, :, :]) ** 2, axis=2)
+
+
+def _kmeans(vectors, clusters, rng, iterations=100):
+	centers = _initial_centers(vectors, clusters, rng)
 	assignments = np.full(len(vectors), -1, dtype=np.int64)
 	for _ in range(iterations):
-		new_assignments = np.argmin(
-			np.sum((vectors[:, None, :] - centers[None, :, :]) ** 2, axis=2), axis=1
-		)
+		new_assignments = np.argmin(_squared_distances(vectors, centers), axis=1)
+		if np.array_equal(assignments, new_assignments):
+			break
+		assignments = new_assignments
+		for cluster in range(clusters):
+			members = vectors[assignments == cluster]
+			if len(members):
+				centers[cluster] = members.mean(axis=0)
+	return assignments
+
+
+def _constrained_assignment(distances, conflicts):
+	"""Greedily assign the most certain tracks while respecting co-occurrence."""
+	assignments = np.full(len(distances), -1, dtype=np.int64)
+	ordered_distances = np.sort(distances, axis=1)
+	if distances.shape[1] > 1:
+		certainty = ordered_distances[:, 1] - ordered_distances[:, 0]
+	else:
+		certainty = -ordered_distances[:, 0]
+	order = sorted(
+		range(len(distances)),
+		key=lambda index: (-certainty[index], ordered_distances[index, 0], index),
+	)
+	for index in order:
+		unavailable = {
+			int(assignments[neighbor])
+			for neighbor in conflicts[index]
+			if assignments[neighbor] >= 0
+		}
+		for identity in np.argsort(distances[index]):
+			if int(identity) not in unavailable:
+				assignments[index] = int(identity)
+				break
+	return assignments
+
+
+def _constrained_kmeans(vectors, clusters, conflicts, rng, iterations=100):
+	"""K-means whose assignment step prevents identities from co-occurring."""
+	centers = _initial_centers(vectors, clusters, rng)
+	assignments = np.full(len(vectors), -2, dtype=np.int64)
+	for _ in range(iterations):
+		new_assignments = _constrained_assignment(
+			_squared_distances(vectors, centers), conflicts)
 		if np.array_equal(assignments, new_assignments):
 			break
 		assignments = new_assignments
@@ -279,9 +359,89 @@ def _write_predictions(path, rows, identity_by_track):
 			writer.writerow(output)
 
 
+def add_identities_to_overlay(overlay_path, predictions_path, scale_factor=1.0,
+							  font_size=0.5, line_thickness=1):
+	"""Add contrastive identity badges to an existing detected overlay video."""
+	identities_by_frame = defaultdict(list)
+	with open(predictions_path, newline='', encoding='utf-8') as handle:
+		reader = csv.DictReader(handle)
+		if 'overlay_frame' not in (reader.fieldnames or []):
+			raise ValueError(
+				'Identity predictions lack overlay_frame values required for video rendering.'
+			)
+		for row in reader:
+			identities_by_frame[int(row['overlay_frame'])].append(row)
+
+	overlay_path = Path(overlay_path)
+	temporary_path = overlay_path.with_name(overlay_path.stem + '_identity_tmp.mp4')
+	capture = cv2.VideoCapture(str(overlay_path))
+	if not capture.isOpened():
+		raise RuntimeError(f'Could not open overlay video for identity rendering: {overlay_path}')
+	fps = capture.get(cv2.CAP_PROP_FPS)
+	width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH))
+	height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
+	total_frames = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
+	writer = cv2.VideoWriter(
+		str(temporary_path), cv2.VideoWriter_fourcc(*'mp4v'), fps, (width, height))
+	if not writer.isOpened():
+		capture.release()
+		raise RuntimeError(f'Could not create identity overlay video: {temporary_path}')
+
+	print(f'Adding contrastive identities to overlay video: {overlay_path}', flush=True)
+	frame_number = 0
+	progress_interval = max(1, total_frames // 10)
+	try:
+		while True:
+			ok, frame = capture.read()
+			if not ok:
+				break
+			frame_number += 1
+			for row in identities_by_frame.get(frame_number, []):
+				identity = int(row['predicted_identity'])
+				x1 = int(round(float(row['x1']) * scale_factor))
+				y2 = int(round(float(row['y2']) * scale_factor))
+				label = f'Identity {identity}' if identity >= 0 else 'Identity unassigned'
+				color = ((37 * (identity + 3)) % 206 + 50,
+						 (83 * (identity + 5)) % 206 + 50,
+						 (149 * (identity + 7)) % 206 + 50) if identity >= 0 else (160, 160, 160)
+				(text_width, text_height), baseline = cv2.getTextSize(
+					label, cv2.FONT_HERSHEY_SIMPLEX, font_size, line_thickness)
+				label_x = min(max(0, x1), max(0, width - text_width - 6))
+				label_y = min(height - baseline - 3, max(text_height + 5, y2 + text_height + 5))
+				cv2.rectangle(
+					frame,
+					(label_x, label_y - text_height - 5),
+					(label_x + text_width + 6, label_y + baseline + 2),
+					(0, 0, 0), -1,
+				)
+				cv2.putText(
+					frame, label, (label_x + 3, label_y - 2),
+					cv2.FONT_HERSHEY_SIMPLEX, font_size, color,
+					line_thickness, cv2.LINE_AA,
+				)
+			writer.write(frame)
+			if frame_number % progress_interval == 0 or frame_number == total_frames:
+				print(
+					f'  {frame_number}/{total_frames} overlay frames rendered '
+					f'({100 * frame_number / max(1, total_frames):.0f}%)',
+					flush=True,
+				)
+	finally:
+		capture.release()
+		writer.release()
+
+	if frame_number == 0:
+		if temporary_path.exists():
+			temporary_path.unlink()
+		raise RuntimeError(f'Overlay video contained no readable frames: {overlay_path}')
+	os.replace(temporary_path, overlay_path)
+	print(f'Saved identity overlay video: {overlay_path}', flush=True)
+	return overlay_path
+
+
 def run_contrastive(manifest, output_dir, num_individuals, parent_checkpoint='',
 					epochs=20, device='auto', seed=42, max_crops_per_track=100,
-					batch_size=64):
+					batch_size=64, allow_duplicate_assignments=False):
 	"""Train, assign identities, and return the prediction CSV path."""
 	_require_torch()
 	if num_individuals < 2:
@@ -295,11 +455,19 @@ def run_contrastive(manifest, output_dir, num_individuals, parent_checkpoint='',
 
 	output_dir = Path(output_dir)
 	output_dir.mkdir(parents=True, exist_ok=True)
+	print(f'Contrastive identity: reading manifest {manifest}', flush=True)
 	rows = _read_manifest(manifest)
 	indices_by_track, negative_pairs = _track_metadata(rows)
+	print(
+		f'Found {len(rows)} detections in {len(indices_by_track)} tracks; '
+		f'{len(negative_pairs)} coexisting track pairs',
+		flush=True,
+	)
 	selected = _sample_indices(indices_by_track, max_crops_per_track, rng)
+	print(f'Loading {len(selected)} representative identity crops...', flush=True)
 	crops = _load_crops(rows, selected)
 	run_device = _device(device)
+	print(f'Using {run_device} for contrastive learning', flush=True)
 	model = IdentityEncoder().to(run_device)
 	if parent_checkpoint:
 		checkpoint = torch.load(parent_checkpoint, map_location=run_device)
@@ -314,11 +482,32 @@ def run_contrastive(manifest, output_dir, num_individuals, parent_checkpoint='',
 		'input_size': INPUT_SIZE,
 		'embedding_dim': EMBEDDING_DIM,
 		'num_individuals': num_individuals,
+		'allow_duplicate_assignments': allow_duplicate_assignments,
 	}, checkpoint_path)
 
+	print(f'Computing embeddings for {len(indices_by_track)} tracks...', flush=True)
 	embeddings = _track_embeddings(model, crops, indices_by_track, run_device, batch_size)
 	tracks = sorted(embeddings)
-	assignments = _kmeans(np.stack([embeddings[track] for track in tracks]), num_individuals, rng)
+	vectors = np.stack([embeddings[track] for track in tracks])
+	if allow_duplicate_assignments:
+		print('Assigning identities with duplicate coexisting assignments allowed...', flush=True)
+		assignments = _kmeans(vectors, num_individuals, rng)
+	else:
+		print('Assigning identities with coexisting-track constraints...', flush=True)
+		track_index = {track: index for index, track in enumerate(tracks)}
+		conflicts = [set() for _ in tracks]
+		for first, second in negative_pairs:
+			first_index = track_index[first]
+			second_index = track_index[second]
+			conflicts[first_index].add(second_index)
+			conflicts[second_index].add(first_index)
+		assignments = _constrained_kmeans(vectors, num_individuals, conflicts, rng)
+	unassigned = int(np.sum(assignments < 0))
+	print(
+		f'Identity assignment complete: {len(assignments) - unassigned} assigned, '
+		f'{unassigned} unassigned (-1)',
+		flush=True,
+	)
 	identity_by_track = {track: int(identity) for track, identity in zip(tracks, assignments)}
 	predictions_path = output_dir / 'identity_predictions.csv'
 	_write_predictions(predictions_path, rows, identity_by_track)
@@ -335,10 +524,15 @@ def main():
 	parser.add_argument('--parent-checkpoint', default='')
 	parser.add_argument('--epochs', type=int, default=20)
 	parser.add_argument('--device', default='auto')
+	parser.add_argument(
+		'--allow-duplicate-assignments', action='store_true',
+		help='Allow tracks visible in the same frame to receive the same identity.',
+	)
 	args = parser.parse_args()
 	run_contrastive(
 		args.manifest, args.output_dir, args.num_individuals,
 		args.parent_checkpoint, args.epochs, args.device,
+		allow_duplicate_assignments=args.allow_duplicate_assignments,
 	)
 
 

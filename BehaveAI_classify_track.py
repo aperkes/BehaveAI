@@ -367,6 +367,10 @@ try:
 		motion_frame_gap = CLI_ARGS.motion_skip + 1
 	contrastive_learning = config['DEFAULT'].get('contrastive_learning', 'false').lower() == 'true'
 	contrastive_n_individuals = int(config['DEFAULT'].get('contrastive_n_individuals', '2'))
+	contrastive_allow_duplicate_assignments = config['DEFAULT'].get(
+		'contrastive_allow_duplicate_assignments', 'false').lower() == 'true'
+	contrastive_omit_identities_from_overlay = config['DEFAULT'].get(
+		'contrastive_omit_identities_from_overlay', 'false').lower() == 'true'
 	contrastive_parent_value = config['DEFAULT'].get('contrastive_parent', '').strip()
 	contrastive_parent = (
 		resolve_project_path(contrastive_parent_value, '') if contrastive_parent_value else ''
@@ -836,7 +840,7 @@ def process_video(file, make_vid=False):
 		manifest_file = open(manifest_path, 'w', newline='', encoding='utf-8')
 		manifest_writer = csv.writer(manifest_file)
 		manifest_writer.writerow([
-			"source_video", "frame", "track_id", "x1", "y1", "x2", "y2"
+			"source_video", "frame", "overlay_frame", "track_id", "x1", "y1", "x2", "y2"
 		])
 
 	print(f"Processing video: {file}")
@@ -1182,7 +1186,7 @@ def process_video(file, make_vid=False):
 					# Detection coordinates are in the scaled processing frame; identity
 					# crops are read from the original source video.
 					manifest_writer.writerow([
-						os.path.abspath(file), frame_idx, tid,
+						os.path.abspath(file), frame_idx, current_frame + 1, tid,
 						int(round(x1 / scale_factor)), int(round(y1 / scale_factor)),
 						int(round(x2 / scale_factor)), int(round(y2 / scale_factor)),
 					])
@@ -1224,16 +1228,25 @@ def process_video(file, make_vid=False):
 	print(f"Done processing {base} | {current_fps:.1f} FPS")
 
 	if contrastive_learning:
-		from contrastive_identity import run_contrastive
+		from contrastive_identity import add_identities_to_overlay, run_contrastive
 		contrastive_output = os.path.join(output_folder, base + "_contrastive")
 		print(f"Starting contrastive identity learning for {base}", flush=True)
-		run_contrastive(
+		predictions_path = run_contrastive(
 			manifest_path,
 			contrastive_output,
 			contrastive_n_individuals,
 			parent_checkpoint=contrastive_parent,
 			epochs=contrastive_epochs,
+			allow_duplicate_assignments=contrastive_allow_duplicate_assignments,
 		)
+		if make_vid and not contrastive_omit_identities_from_overlay:
+			add_identities_to_overlay(
+				os.path.join(output_folder, base + "_detected.mp4"),
+				predictions_path,
+				scale_factor=scale_factor,
+				font_size=font_size,
+				line_thickness=line_thickness,
+			)
 
 def input_videos(inputs):
 	"""Resolve explicit files/directories, or fall back to the configured input folder."""

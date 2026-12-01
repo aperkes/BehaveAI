@@ -428,6 +428,8 @@ class SettingsEditorApp(tk.Tk):
 		self.contrastive_enabled_var = tk.BooleanVar(value=False)
 		self.contrastive_n_individuals_var = tk.IntVar(value=2)
 		self.contrastive_parent_var = tk.StringVar()
+		self.contrastive_allow_duplicates_var = tk.BooleanVar(value=False)
+		self.contrastive_omit_overlay_identities_var = tk.BooleanVar(value=False)
 
 		self.cfg = configparser.ConfigParser()
 		self.cfg.optionxform = str  # preserve case
@@ -842,6 +844,27 @@ class SettingsEditorApp(tk.Tk):
 			text='The parent model initializes each child video before fine-tuning.',
 			wraplength=580,
 		).grid(row=3, column=0, columnspan=3, sticky='w', padx=8, pady=(8, 0))
+		self.contrastive_allow_duplicates_check = ttk.Checkbutton(
+			tab_contrastive,
+			text='Allow duplicate identity assignments on the same frame',
+			variable=self.contrastive_allow_duplicates_var,
+			command=self._set_dirty,
+		)
+		self.contrastive_allow_duplicates_check.grid(
+			row=4, column=0, columnspan=3, sticky='w', padx=8, pady=(12, 0))
+		ttk.Label(
+			tab_contrastive,
+			text='When disabled, coexisting tracks cannot share an identity; excess or conflicting tracks are marked -1.',
+			wraplength=580,
+		).grid(row=5, column=0, columnspan=3, sticky='w', padx=28, pady=(4, 0))
+		self.contrastive_omit_overlay_identities_check = ttk.Checkbutton(
+			tab_contrastive,
+			text='Omit identities from overlayed video',
+			variable=self.contrastive_omit_overlay_identities_var,
+			command=self._set_dirty,
+		)
+		self.contrastive_omit_overlay_identities_check.grid(
+			row=6, column=0, columnspan=3, sticky='w', padx=8, pady=(12, 0))
 		tab_contrastive.columnconfigure(1, weight=1)
 		self.contrastive_parent_var.trace_add('write', lambda *a: self._set_dirty())
 		self._update_contrastive_controls()
@@ -1001,6 +1024,10 @@ class SettingsEditorApp(tk.Tk):
 		self.contrastive_n_individuals_var.set(
 			int(d.get('contrastive_n_individuals', fallback='2')))
 		self.contrastive_parent_var.set(d.get('contrastive_parent', fallback=''))
+		self.contrastive_allow_duplicates_var.set(self._str_to_bool(
+			d.get('contrastive_allow_duplicate_assignments', fallback='false')))
+		self.contrastive_omit_overlay_identities_var.set(self._str_to_bool(
+			d.get('contrastive_omit_identities_from_overlay', fallback='false')))
 		self._update_contrastive_controls()
 
 		if 'kalman' in self.cfg:
@@ -1040,7 +1067,8 @@ class SettingsEditorApp(tk.Tk):
 		for widget in (
 			self.contrastive_count_label, self.contrastive_count_spinbox,
 			self.contrastive_parent_label, self.contrastive_parent_entry,
-			self.contrastive_parent_button,
+			self.contrastive_parent_button, self.contrastive_allow_duplicates_check,
+			self.contrastive_omit_overlay_identities_check,
 		):
 			widget.configure(state=state)
 
@@ -1377,6 +1405,10 @@ class SettingsEditorApp(tk.Tk):
 		new_default['contrastive_learning'] = str(self.contrastive_enabled_var.get()).lower()
 		new_default['contrastive_n_individuals'] = str(self.contrastive_n_individuals_var.get())
 		new_default['contrastive_parent'] = self.contrastive_parent_var.get().strip()
+		new_default['contrastive_allow_duplicate_assignments'] = str(
+			self.contrastive_allow_duplicates_var.get()).lower()
+		new_default['contrastive_omit_identities_from_overlay'] = str(
+			self.contrastive_omit_overlay_identities_var.get()).lower()
 
 		# ---- write kalman section (unchanged logic) ----
 		if 'kalman' not in self.cfg:

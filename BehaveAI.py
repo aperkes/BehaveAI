@@ -302,6 +302,8 @@ secondary_static_hotkeys = 0
 contrastive_learning = false
 contrastive_n_individuals = 2
 contrastive_parent =
+contrastive_allow_duplicate_assignments = false
+contrastive_omit_identities_from_overlay = false
 
 # Batch output and motion sampling
 make_overlay_video = true
