@@ -716,6 +716,10 @@ class SettingsEditorApp(tk.Tk):
 		self.frame_skip_var = tk.IntVar(value=0)
 		ttk.Spinbox(tab2, from_=0, to=10000, textvariable=self.frame_skip_var, width=8, command=self._set_dirty).grid(row=6, column=1, sticky='w', padx=8)
 
+		ttk.Label(tab2, text='Motion frame gap').grid(row=7, column=0, sticky='w', padx=8, pady=(6,0))
+		self.motion_frame_gap_var = tk.IntVar(value=1)
+		ttk.Spinbox(tab2, from_=1, to=10000, textvariable=self.motion_frame_gap_var, width=8, command=self._set_dirty).grid(row=7, column=1, sticky='w', padx=8)
+
 		# TAB 3: Model type
 		tab3 = ttk.Frame(notebook)
 		notebook.add(tab3, text='Model type')
@@ -856,6 +860,12 @@ class SettingsEditorApp(tk.Tk):
 		ttk.Label(tab5, text='Font size').pack(anchor='w', pady=(6,0))
 		ttk.Spinbox(tab5, from_=0.1, to=5.0, increment=0.1, textvariable=self.font_size_var, width=6, command=self._set_dirty).pack(anchor='w')
 
+		self.make_overlay_video_var = tk.BooleanVar(value=True)
+		ttk.Checkbutton(
+			tab5, text='Create detected overlay video during batch classification',
+			variable=self.make_overlay_video_var, command=self._set_dirty,
+		).pack(anchor='w', pady=(12, 0))
+
 		# bottom save/cancel
 		bottom = ttk.Frame(self)
 		bottom.pack(side='bottom', fill='x', padx=8, pady=8)
@@ -929,6 +939,8 @@ class SettingsEditorApp(tk.Tk):
 		# viewing
 		self.line_thickness_var.set(int(d.get('line_thickness', fallback='1')))
 		self.font_size_var.set(float(d.get('font_size', fallback='0.6')))
+		self.make_overlay_video_var.set(
+			self._str_to_bool(d.get('make_overlay_video', fallback='true')))
 		self.motion_blocks_static_var.set(self._str_to_bool(d.get('motion_blocks_static', fallback='true')))
 		self.static_blocks_motion_var.set(self._str_to_bool(d.get('static_blocks_motion', fallback='false')))
 
@@ -940,6 +952,8 @@ class SettingsEditorApp(tk.Tk):
 		self.lum_weight_var.set(float(d.get('lum_weight', fallback='0.5')))
 		self.rgb_mult_var.set(d.get('rgb_multipliers', fallback='4,4,4'))
 		self.frame_skip_var.set(int(d.get('frame_skip', fallback='0')))
+		self.motion_frame_gap_var.set(
+			int(d.get('motion_frame_gap', fallback=str(self.frame_skip_var.get() + 1))))
 		# ~ self.scale_factor_var.set(float(d.get('scale_factor', fallback='1.0')))
 
 		# Save a snapshot of motion-related settings for later change detection
@@ -951,6 +965,8 @@ class SettingsEditorApp(tk.Tk):
 			'lum_weight': str(d.get('lum_weight', fallback='0.5')),
 			'rgb_multipliers': str(d.get('rgb_multipliers', fallback='4,4,4')).replace(' ', ''),
 			'frame_skip': str(d.get('frame_skip', fallback='0')),
+			'motion_frame_gap': str(d.get(
+				'motion_frame_gap', fallback=str(self.frame_skip_var.get() + 1))),
 			'motion_blocks_static': str(d.get('motion_blocks_static', fallback='false')).lower(),
 			'static_blocks_motion': str(d.get('static_blocks_motion', fallback='false')).lower(),
 		}
@@ -1125,6 +1141,7 @@ class SettingsEditorApp(tk.Tk):
 			'lum_weight': str(self.lum_weight_var.get()),
 			'rgb_multipliers': str(self.rgb_mult_var.get()).replace(' ', ''),
 			'frame_skip': str(self.frame_skip_var.get()),
+			'motion_frame_gap': str(self.motion_frame_gap_var.get()),
 			'motion_blocks_static': str(self.motion_blocks_static_var.get()).lower(),
 			'static_blocks_motion': str(self.static_blocks_motion_var.get()).lower(),
 		}
@@ -1224,6 +1241,16 @@ class SettingsEditorApp(tk.Tk):
 
 	def on_save(self):
 		# ---- validation ----
+		try:
+			motion_frame_gap = self.motion_frame_gap_var.get()
+		except tk.TclError:
+			messagebox.showwarning(
+				'Invalid motion settings', 'Motion frame gap must be a whole number.')
+			return
+		if motion_frame_gap < 1:
+			messagebox.showwarning(
+				'Invalid motion settings', 'Motion frame gap must be at least 1.')
+			return
 		if self.contrastive_enabled_var.get():
 			try:
 				n_individuals = self.contrastive_n_individuals_var.get()
@@ -1313,6 +1340,7 @@ class SettingsEditorApp(tk.Tk):
 		new_default['scale_factor'] = '1.0'
 		new_default['line_thickness'] = str(self.line_thickness_var.get())
 		new_default['font_size'] = str(self.font_size_var.get())
+		new_default['make_overlay_video'] = str(self.make_overlay_video_var.get()).lower()
 		new_default['val_frequency'] = str(self.val_frequency_var.get())
 	
 		# motion strategy
@@ -1323,6 +1351,7 @@ class SettingsEditorApp(tk.Tk):
 		new_default['lum_weight'] = str(self.lum_weight_var.get())
 		new_default['rgb_multipliers'] = self.rgb_mult_var.get()
 		new_default['frame_skip'] = str(self.frame_skip_var.get())
+		new_default['motion_frame_gap'] = str(self.motion_frame_gap_var.get())
 		# ~ new_default['scale_factor'] = str(self.scale_factor_var.get())
 	
 		# model type

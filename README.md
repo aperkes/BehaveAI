@@ -43,3 +43,20 @@ If you use BehaveAI please cite:
 
 
 See the [project Wiki](https://github.com/troscianko/BehaveAI/wiki) for detailed instructions.
+
+## Command-line batch classification
+
+`BehaveAI_classify_track.py` can process the input directory configured by a project, or
+an explicit video supplied on the command line:
+
+```bash
+python BehaveAI_classify_track.py \
+  --settings projects/my_project/BehaveAI_settings.ini \
+  --input video.mp4 \
+  --output output
+```
+
+Tracking CSV output is always created. Add `--make-vid` to create the detected overlay
+video, and use `--motion-skip N` to compare motion-history frames separated by `N`
+skipped source frames independently of the normal output `frame_skip`. The settings GUI
+provides the same controls as “Motion frame gap” and “Create detected overlay video”.

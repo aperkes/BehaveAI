@@ -303,6 +303,10 @@ contrastive_learning = false
 contrastive_n_individuals = 2
 contrastive_parent =
 
+# Batch output and motion sampling
+make_overlay_video = true
+motion_frame_gap = 1
+
 """
 
 			ini_path.write_text(ini_template)
@@ -342,7 +346,13 @@ contrastive_parent =
 
 		# run with project's cwd so outputs and generation happen inside project folder
 		try:
-			proc = subprocess.Popen([sys.executable, '-u', str(script_path), str(self.current_project)],
+			command = [sys.executable, '-u', str(script_path), str(self.current_project)]
+			if script_name == 'BehaveAI_classify_track.py':
+				settings = configparser.ConfigParser()
+				settings.read(self.current_project / 'BehaveAI_settings.ini')
+				if settings['DEFAULT'].getboolean('make_overlay_video', fallback=True):
+					command.append('--make-vid')
+			proc = subprocess.Popen(command,
 									stdout=subprocess.PIPE,
 									stderr=subprocess.PIPE,
 									bufsize=0,

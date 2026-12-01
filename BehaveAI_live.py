@@ -19,6 +19,7 @@ import subprocess
 # detections identically (single implementations of each - see CLAUDE.md)
 import box_geometry as bg
 from kalman_tracker import KalmanTracker
+from motion_processor import MotionProcessor
 
 
 # -------------------------
@@ -251,6 +252,8 @@ try:
 	line_thickness        = int(config['DEFAULT'].get('line_thickness','1'))
 	font_size             = float(config['DEFAULT'].get('font_size','0.5'))
 	frame_skip            = int(config['DEFAULT'].get('frame_skip','0'))
+	motion_history_frames = int(config['DEFAULT'].get('motion_history_frames', '3'))
+	motion_frame_gap      = int(config['DEFAULT'].get('motion_frame_gap', str(frame_skip + 1)))
 
 	process_noise_pos_ratio = float(config['kalman'].get('process_noise_pos_ratio','0.05'))
 	process_noise_vel_ratio = float(config['kalman'].get('process_noise_vel_ratio','0.1'))
@@ -436,8 +439,6 @@ class CameraProcessor:
 		self.secondary_motion_models = {}
 		self.ornt_static_models = {}   # per-primary-class head/tail orientation classifiers
 		self.ornt_motion_models = {}   # (oriented projects with disambiguate_head_tail only)
-
-		self.prev_frames = None
 
 		os.makedirs(clips_dir,     exist_ok=True)
 		os.makedirs(output_folder, exist_ok=True)
@@ -1032,7 +1033,22 @@ class CameraProcessor:
 			csv_header += ["angle_deg", "width", "length"]   # same extra columns as batch output
 		csv_writer.writerow(csv_header)
 
-		prev_frames = None
+		motion_processor = MotionProcessor(
+			history_frames=motion_history_frames,
+			frame_gap=motion_frame_gap,
+			strategy=strategy,
+			exp_a=expA,
+			exp_b=expB,
+			lum_weight=lum_weight,
+			rgb_multipliers=rgb_multipliers,
+			motion_threshold=motion_threshold,
+			chromatic_tail_only=chromatic_tail_only == 'true',
+		)
+		motion_shape = None
+		motion_enabled = (
+			primary_motion_classes[0] != '0'
+			or (secondary_motion_classes and secondary_motion_classes[0] != '0')
+		)
 		frame_idx   = 0
 		frame_count = 0
 		last_processed = None   # results of the last processed frame, redrawn on frame_skip'd frames
@@ -1109,12 +1125,15 @@ class CameraProcessor:
 				yolo_gray  = gray
 				roi_offset = (0, 0)
 
-			if prev_frames is not None and prev_frames[0].shape != yolo_gray.shape:
-				prev_frames = None
+			if motion_shape != yolo_gray.shape:
+				motion_processor.reset()
+				motion_shape = yolo_gray.shape
+			motion_candidate = (
+				motion_processor.update(yolo_frame) if motion_enabled
+				else yolo_frame.copy()
+			)
 
-			if prev_frames is None:
-				prev_frames   = [yolo_gray.copy() for _ in range(3)]
-				motion_image  = yolo_frame.copy()
+			if motion_enabled and motion_candidate is None:
 				tnow = time.time(); self.frame_timestamps.append(tnow)
 				while self.frame_timestamps and (tnow - self.frame_timestamps[0]) > 1.0:
 					self.frame_timestamps.popleft()
@@ -1134,45 +1153,16 @@ class CameraProcessor:
 				continue
 
 			# ---- frame_skip: only every (frame_skip+1)th frame is processed ----
-			# Matches batch processing and annotation: the motion buffers advance, and detection/
-			# merging/secondary classification/tracking run, only on processed frames - so live motion
-			# images match the ones the models were trained on. Skipped frames are still displayed and
-			# recorded at full rate, with the last processed frame's results redrawn on them. A ROI
-			# change forces processing so cached results are never drawn at a stale offset.
+			# Detection/tracking runs only on processed frames. Motion history advances on every
+			# source frame using its independent motion_frame_gap, matching batch processing.
+			# Skipped frames are displayed and recorded with the last processed results.
 			ox, oy = roi_offset
 			process_frame = (frame_count == 0 or last_processed is None
 			                 or last_processed['roi_offset'] != roi_offset
 			                 or last_processed['motion_image'].shape != yolo_frame.shape)
 			if process_frame:
 				frame_count = 0   # (re)start the skip cadence from this frame
-				# ---- Motion processing ----
-				# (secondary_motion_classes is emptied to [] in hierarchical mode when only the static
-				# stream has secondary classes, so it can't be indexed unguarded)
-				if primary_motion_classes[0] != '0' or (secondary_motion_classes and secondary_motion_classes[0] != '0'):
-					diffs = [cv2.absdiff(prev_frames[j], yolo_gray) for j in range(3)]
-					if strategy == 'exponential':
-						prev_frames[0] = yolo_gray
-						prev_frames[1] = cv2.addWeighted(prev_frames[1], expA, yolo_gray, 1-expA, 0)
-						prev_frames[2] = cv2.addWeighted(prev_frames[2], expB, yolo_gray, 1-expB, 0)
-					else:
-						prev_frames[2] = prev_frames[1]; prev_frames[1] = prev_frames[0]
-						prev_frames[0] = yolo_gray
-
-					if chromatic_tail_only == 'true':
-						tb = cv2.subtract(diffs[0], diffs[1])
-						tr = cv2.subtract(diffs[2], diffs[1])
-						tg = cv2.subtract(diffs[1], diffs[0])
-						blue  = cv2.addWeighted(yolo_gray, lum_weight, tb, rgb_multipliers[2], motion_threshold)
-						green = cv2.addWeighted(yolo_gray, lum_weight, tg, rgb_multipliers[1], motion_threshold)
-						red   = cv2.addWeighted(yolo_gray, lum_weight, tr, rgb_multipliers[0], motion_threshold)
-					else:
-						blue  = cv2.addWeighted(yolo_gray, lum_weight, diffs[0], rgb_multipliers[2], motion_threshold)
-						green = cv2.addWeighted(yolo_gray, lum_weight, diffs[1], rgb_multipliers[1], motion_threshold)
-						red   = cv2.addWeighted(yolo_gray, lum_weight, diffs[2], rgb_multipliers[0], motion_threshold)
-
-					motion_image = cv2.merge((blue, green, red)).astype(np.uint8)
-				else:
-					motion_image = yolo_frame.copy()
+				motion_image = motion_candidate
 
 				# ---- Primary detections ----
 				all_detections = []

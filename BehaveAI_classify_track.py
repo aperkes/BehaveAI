@@ -3,7 +3,7 @@ import numpy as np
 import csv
 import os
 import glob
-from ultralytics import YOLO
+import argparse
 import configparser
 import time
 import shutil
@@ -14,6 +14,38 @@ import subprocess
 import sys
 import box_geometry as bg
 from kalman_tracker import KalmanTracker
+from motion_processor import MotionProcessor
+
+
+def build_parser():
+	parser = argparse.ArgumentParser(
+		description='Train BehaveAI models when needed, then classify and track video.')
+	parser.add_argument(
+		'settings_target', nargs='?',
+		help='legacy project directory or BehaveAI_settings.ini path')
+	parser.add_argument(
+		'--settings', '--config', '-s',
+		help='project directory or BehaveAI_settings.ini path')
+	parser.add_argument(
+		'--input', '--in-file', '--in_file', '-i', action='append', dest='inputs',
+		help='input video or directory; repeat for multiple inputs')
+	parser.add_argument(
+		'--output', '--out-folder', '--out_folder', '-o',
+		help='output directory (overrides output_dir in settings)')
+	parser.add_argument(
+		'--make-vid', '--make_vid', '-v', action='store_true',
+		help='create the detected overlay video')
+	parser.add_argument(
+		'--motion-skip', type=int,
+		help='raw frames skipped between motion-history samples; overrides settings')
+	return parser
+
+
+CLI_ARGS = build_parser().parse_args()
+INVOCATION_CWD = os.getcwd()
+
+# Import model libraries only after argparse has handled --help and errors.
+from ultralytics import YOLO
 
 
 # --- NCNN helper utilities -----------------------
@@ -169,8 +201,9 @@ def pick_ini_via_dialog():
 	return path
 
 # Determine config_path (accept project dir or direct INI path)
-if len(sys.argv) > 1:
-	arg = os.path.abspath(sys.argv[1])
+settings_arg = CLI_ARGS.settings or CLI_ARGS.settings_target
+if settings_arg:
+	arg = os.path.abspath(settings_arg)
 	if os.path.isdir(arg):
 		config_path = os.path.join(arg, "BehaveAI_settings.ini")
 	else:
@@ -183,7 +216,9 @@ else:
 
 config_path = os.path.abspath(config_path)
 if not os.path.exists(config_path):
-	tk.messagebox.showerror("Missing settings", f"Configuration file not found: {config_path}")
+	if settings_arg:
+		raise FileNotFoundError(f"Configuration file not found: {config_path}")
+	messagebox.showerror("Missing settings", f"Configuration file not found: {config_path}")
 	sys.exit(1)
 
 # Set project directory to the INI parent and make it the working directory
@@ -214,6 +249,8 @@ output_dir_ini = config['DEFAULT'].get('output_dir', 'output')
 clips_dir = resolve_project_path(clips_dir_ini, 'clips')
 input_folder = resolve_project_path(input_dir_ini, 'input')
 output_folder = resolve_project_path(output_dir_ini, 'output')
+if CLI_ARGS.output:
+	output_folder = os.path.abspath(os.path.join(INVOCATION_CWD, CLI_ARGS.output))
 
 
 # Read parameters
@@ -322,6 +359,12 @@ try:
 	line_thickness = int(config['DEFAULT'].get('line_thickness', '1'))
 	font_size = float(config['DEFAULT'].get('font_size', '0.5'))
 	frame_skip = int(config['DEFAULT'].get('frame_skip', '0'))
+	motion_history_frames = int(config['DEFAULT'].get('motion_history_frames', '3'))
+	motion_frame_gap = int(config['DEFAULT'].get('motion_frame_gap', str(frame_skip + 1)))
+	if CLI_ARGS.motion_skip is not None:
+		if CLI_ARGS.motion_skip < 0:
+			raise ValueError("--motion-skip cannot be negative")
+		motion_frame_gap = CLI_ARGS.motion_skip + 1
 	contrastive_learning = config['DEFAULT'].get('contrastive_learning', 'false').lower() == 'true'
 	contrastive_n_individuals = int(config['DEFAULT'].get('contrastive_n_individuals', '2'))
 	contrastive_parent_value = config['DEFAULT'].get('contrastive_parent', '').strip()
@@ -662,20 +705,25 @@ if disambiguate_head_tail:
 def _orient_conf(model, img):
 	"""Probability the given whole crop is in the 'correct' (head-left, tail-right) orientation,
 	per the per-primary-class orientation classifier."""
-	if img is None or img.size == 0:
-		return 0.0
-	res = model.predict(img, verbose=False)
-	probs = res[0].probs
-	if probs is None:
-		return 0.0
+	return _orient_confs(model, [img])[0]
+
+
+def _orient_confs(model, images):
+	"""Return 'correct' confidence for a batch of orientation crops."""
 	correct_idx = None
 	for idx, name in model.names.items():
 		if name == 'correct':
 			correct_idx = idx
 			break
 	if correct_idx is None:
-		return 0.0
-	return float(probs.data[correct_idx])
+		return [0.0] * len(images)
+	if any(img is None or img.size == 0 for img in images):
+		return [0.0] * len(images)
+	results = model.predict(images, verbose=False)
+	return [
+		0.0 if result.probs is None else float(result.probs.data[correct_idx])
+		for result in results
+	]
 
 
 def _disambiguate_head_tail(crop_img, head, tail, width, primary_class, is_motion):
@@ -688,7 +736,11 @@ def _disambiguate_head_tail(crop_img, head, tail, width, primary_class, is_motio
 	model = (ornt_motion_models if is_motion else ornt_static_models).get(primary_class)
 	if model is None:
 		return head, tail, width
-	return bg.best_head_tail_orientation(crop_img, head, tail, width, lambda img: _orient_conf(model, img))
+	return bg.best_head_tail_orientation(
+		crop_img, head, tail, width,
+		lambda img: _orient_conf(model, img),
+		lambda images: _orient_confs(model, images),
+	)
 
 
 #-------CHECK PRIMARY MODEL EXISTS----------
@@ -704,9 +756,6 @@ if primary_motion_classes[0] != '0':
 
 # --- PARAMETERS -----------------------------------------------------------
 
-expA2 = 1 - expA
-expB2 = 1 - expB
-
 #input_folder = "./input/"
 #output_folder = "./output/"
 
@@ -716,7 +765,7 @@ iou = bg.iou  # shared axis-aligned overlap-proportion helper (box_geometry.py)
 	
 
 # --- MAIN PROCESSING -----------------------------------------------------
-def process_video(file):
+def process_video(file, make_vid=False):
 	os.makedirs(output_folder, exist_ok=True)
 	base = os.path.splitext(os.path.basename(file))[0]
 	cap = cv2.VideoCapture(file)
@@ -725,10 +774,15 @@ def process_video(file):
 	w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)*scale_factor)
 	h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)*scale_factor)
 	fps = cap.get(cv2.CAP_PROP_FPS)
-	writer = cv2.VideoWriter(
-		os.path.join(output_folder, base + "_detected.mp4"),
-		cv2.VideoWriter_fourcc(*'mp4v'), fps, (w, h)
-	)
+	writer = None
+	if make_vid:
+		writer = cv2.VideoWriter(
+			os.path.join(output_folder, base + "_detected.mp4"),
+			cv2.VideoWriter_fourcc(*'mp4v'), fps, (w, h)
+		)
+		if not writer.isOpened():
+			cap.release()
+			raise RuntimeError(f"Could not create overlay video for: {file}")
 
 	detect_task = "obb" if oriented else "detect"
 
@@ -749,7 +803,18 @@ def process_video(file):
 							 process_noise_pos_ratio, process_noise_vel_ratio, measurement_noise_ratio,
 							 merge_aware=merge_aware, frames_per_step=frame_skip + 1)
 
-	prev_frames, frame_idx = None, 0
+	motion_processor = MotionProcessor(
+		history_frames=motion_history_frames,
+		frame_gap=motion_frame_gap,
+		strategy=strategy,
+		exp_a=expA,
+		exp_b=expB,
+		lum_weight=lum_weight,
+		rgb_multipliers=rgb_multipliers,
+		motion_threshold=motion_threshold,
+		chromatic_tail_only=chromatic_tail_only == 'true',
+	)
+	frame_idx = 0
 	csv_file = open(os.path.join(output_folder, base + "_tracking.csv"), 'w', newline='')
 	csv_writer = csv.writer(csv_file)
 	# Updated CSV header with four streams
@@ -777,6 +842,7 @@ def process_video(file):
 	print(f"Processing video: {file}")
 	print('Initialising')
 	current_frame = 0
+	current_fps = 0.0
 	print_tick = 0
 	start_time = time.time()
 
@@ -786,44 +852,21 @@ def process_video(file):
 		ret, raw_frame = cap.read()
 		if not ret: break
 		frame_idx += 1
+		if scale_factor != 1.0:
+			raw_frame = cv2.resize(raw_frame, None, fx=scale_factor, fy=scale_factor)
+		motion_candidate = (
+			motion_processor.update(raw_frame)
+			if primary_motion_classes[0] != '0'
+			else None
+		)
 		if frame_count == 0:
-			if scale_factor != 1.0:
-				raw_frame = cv2.resize(raw_frame, None, fx=scale_factor, fy=scale_factor)
-			gray = cv2.cvtColor(raw_frame, cv2.COLOR_BGR2GRAY)
-			frame = raw_frame.copy()
-			if prev_frames is None:
-				prev_frames = [gray.copy() for _ in range(3)]
+			frame = raw_frame.copy() if make_vid else raw_frame
+			if primary_motion_classes[0] != '0' and motion_candidate is None:
+				frame_count += 1
+				if frame_count > frame_skip:
+					frame_count = 0
 				continue
-			
-			# only process motion information if necessary
-			if primary_motion_classes[0] != '0':
-	
-				diffs = [cv2.absdiff(prev_frames[j], gray) for j in range(3)]
-				
-				if strategy == 'exponential':
-					prev_frames[0] = gray
-					prev_frames[1] = cv2.addWeighted(prev_frames[1], expA, gray, expA2, 0)
-					prev_frames[2] = cv2.addWeighted(prev_frames[2], expB, gray, expB2, 0)
-				elif strategy == 'sequential':
-					prev_frames[2] = prev_frames[1]
-					prev_frames[1] = prev_frames[0]
-					prev_frames[0] = gray
-
-
-				if chromatic_tail_only == 'true':
-					tb = cv2.subtract(diffs[0], diffs[1])	
-					tr = cv2.subtract(diffs[2], diffs[1])
-					tg = cv2.subtract(diffs[1], diffs[0])
-							
-					blue = cv2.addWeighted(gray, lum_weight, tb, rgb_multipliers[2], motion_threshold)
-					green = cv2.addWeighted(gray, lum_weight, tg, rgb_multipliers[1], motion_threshold)
-					red = cv2.addWeighted(gray, lum_weight, tr, rgb_multipliers[0], motion_threshold)
-				else:
-					blue = cv2.addWeighted(gray, lum_weight, diffs[0], rgb_multipliers[2], motion_threshold)
-					green = cv2.addWeighted(gray, lum_weight, diffs[1], rgb_multipliers[1], motion_threshold)
-					red = cv2.addWeighted(gray, lum_weight, diffs[2], rgb_multipliers[0], motion_threshold)
-
-				motion_image = cv2.merge((blue, green, red)).astype(np.uint8)
+			motion_image = motion_candidate
 	
 			# Collect all primary detections
 			all_detections = []
@@ -1155,7 +1198,8 @@ def process_video(file):
 			cv2.putText(frame, label, (line_thickness*2, label_h + line_thickness*2), 
 					   cv2.FONT_HERSHEY_SIMPLEX, font_size, text_color, line_thickness)
 						   
-			writer.write(frame)
+			if writer is not None:
+				writer.write(frame)
 			
 			if print_tick > progress_update:
 				elapsed = time.time() - start_time
@@ -1172,7 +1216,8 @@ def process_video(file):
 			frame_count = 0
 
 	cap.release()
-	writer.release()
+	if writer is not None:
+		writer.release()
 	csv_file.close()
 	if manifest_file is not None:
 		manifest_file.close()
@@ -1190,6 +1235,27 @@ def process_video(file):
 			epochs=contrastive_epochs,
 		)
 
+def input_videos(inputs):
+	"""Resolve explicit files/directories, or fall back to the configured input folder."""
+	if not inputs:
+		return sorted(path for path in glob.glob(os.path.join(input_folder, "*.*"))
+					  if os.path.isfile(path))
+	videos = []
+	for value in inputs:
+		path = os.path.abspath(os.path.join(INVOCATION_CWD, value))
+		if os.path.isdir(path):
+			videos.extend(sorted(candidate for candidate in glob.glob(os.path.join(path, "*.*"))
+								 if os.path.isfile(candidate)))
+		elif os.path.isfile(path):
+			videos.append(path)
+		else:
+			raise FileNotFoundError(f"Input video or directory not found: {path}")
+	return videos
+
+
 if __name__ == '__main__':
-	for vid in glob.glob(os.path.join(input_folder, "*.*")):
-		process_video(vid)
+	videos = input_videos(CLI_ARGS.inputs)
+	if not videos:
+		raise FileNotFoundError("No input videos were found.")
+	for vid in videos:
+		process_video(vid, make_vid=CLI_ARGS.make_vid)
