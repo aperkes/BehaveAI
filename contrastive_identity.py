@@ -32,15 +32,18 @@ else:
 
 INPUT_SIZE = 96
 EMBEDDING_DIM = 64
+DEFAULT_MAX_CROPS = 25_000
+FORWARD_DECODE_LIMIT = 250
 
 
 class IdentityEncoder(nn.Module if nn is not None else object):
 	"""Small convolutional encoder suitable for cropped animal images."""
 
-	def __init__(self, embedding_dim=EMBEDDING_DIM):
+	def __init__(self, embedding_dim=EMBEDDING_DIM, input_channels=1):
 		super().__init__()
+		self.input_channels = input_channels
 		self.features = nn.Sequential(
-			nn.Conv2d(3, 32, 5, stride=2, padding=2), nn.ReLU(inplace=True),
+			nn.Conv2d(input_channels, 32, 5, stride=2, padding=2), nn.ReLU(inplace=True),
 			nn.Conv2d(32, 64, 3, stride=2, padding=1), nn.ReLU(inplace=True),
 			nn.Conv2d(64, 128, 3, stride=2, padding=1), nn.ReLU(inplace=True),
 			nn.AdaptiveAvgPool2d(1),
@@ -100,17 +103,52 @@ def _track_metadata(rows):
 	return indices_by_track, sorted(negative_pairs)
 
 
-def _sample_indices(indices_by_track, max_crops_per_track, rng):
+def _sample_indices(indices_by_track, max_crops_per_track, max_crops):
+	"""Select time-spaced crops while preserving coverage of every track."""
+	tracks = list(indices_by_track)
+	lengths = np.asarray([
+		min(len(indices_by_track[track]), max_crops_per_track) for track in tracks
+	], dtype=np.int64)
+	total_available = int(lengths.sum())
+	if max_crops <= 0 or total_available <= max_crops:
+		quotas = lengths
+	else:
+		minimums = np.minimum(lengths, 2)
+		minimum_required = int(minimums.sum())
+		if max_crops < minimum_required:
+			raise ValueError(
+				f'Global crop cap {max_crops:,} is too small to retain one crop per '
+				f'track and two where available; at least {minimum_required:,} are required.'
+			)
+		quotas = minimums.copy()
+		capacities = lengths - quotas
+		remaining = max_crops - minimum_required
+		while remaining > 0 and int(capacities.sum()) > 0:
+			shares = remaining * capacities / capacities.sum()
+			additions = np.minimum(capacities, np.floor(shares).astype(np.int64))
+			if not additions.any():
+				order = np.argsort(-shares)
+				additions[order[:min(remaining, len(order))]] = 1
+				additions = np.minimum(additions, capacities)
+			quotas += additions
+			capacities -= additions
+			remaining -= int(additions.sum())
+
 	selected = []
-	for indices in indices_by_track.values():
-		if len(indices) > max_crops_per_track:
-			selected.extend(rng.sample(indices, max_crops_per_track))
-		else:
-			selected.extend(indices)
+	for track, quota in zip(tracks, quotas):
+		indices = indices_by_track[track]
+		positions = np.linspace(0, len(indices) - 1, int(quota), dtype=np.int64)
+		selected.extend(indices[int(position)] for position in np.unique(positions))
+	print(
+		f'Representative crop selection: {len(selected):,}/{total_available:,} crops '
+		f'from {len(tracks):,} tracks '
+		f'(global cap: {"unlimited" if max_crops <= 0 else f"{max_crops:,}"}).',
+		flush=True,
+	)
 	return sorted(selected)
 
 
-def _letterbox(image, size=INPUT_SIZE):
+def _letterbox(image, size=INPUT_SIZE, input_channels=1):
 	height, width = image.shape[:2]
 	if height < 1 or width < 1:
 		raise ValueError('Cannot resize an empty identity crop.')
@@ -122,11 +160,13 @@ def _letterbox(image, size=INPUT_SIZE):
 	x_offset = (size - new_width) // 2
 	y_offset = (size - new_height) // 2
 	canvas[y_offset:y_offset + new_height, x_offset:x_offset + new_width] = resized
+	if input_channels == 1:
+		return cv2.cvtColor(canvas, cv2.COLOR_BGR2GRAY)[:, :, None]
 	return cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB)
 
 
-def _load_crops(rows, selected_indices):
-	"""Decode selected crops in frame order and return normalized tensors."""
+def _load_crops(rows, selected_indices, input_channels):
+	"""Decode selected crops with forward reads and retain compact uint8 tensors."""
 	selected = set(selected_indices)
 	by_video = defaultdict(lambda: defaultdict(list))
 	for index in selected_indices:
@@ -145,8 +185,22 @@ def _load_crops(rows, selected_indices):
 		capture = cv2.VideoCapture(video)
 		if not capture.isOpened():
 			raise RuntimeError(f'Could not open source video: {video}')
+		last_frame_number = None
+		seek_count = 0
+		forward_count = 0
 		for frame_number in sorted(indices_by_frame):
-			capture.set(cv2.CAP_PROP_POS_FRAMES, frame_number - 1)
+			gap = None if last_frame_number is None else frame_number - last_frame_number
+			if gap is None or gap > FORWARD_DECODE_LIMIT:
+				capture.set(cv2.CAP_PROP_POS_FRAMES, frame_number - 1)
+				seek_count += 1
+			else:
+				for _ in range(gap - 1):
+					if not capture.grab():
+						capture.release()
+						raise RuntimeError(
+							f'Could not advance to frame {frame_number} in {video}'
+						)
+					forward_count += gap
 			ok, frame = capture.read()
 			if not ok:
 				capture.release()
@@ -159,8 +213,10 @@ def _load_crops(rows, selected_indices):
 				y1, y2 = max(0, y1), min(height, y2)
 				if x2 <= x1 or y2 <= y1:
 					raise ValueError(f'Invalid crop at manifest row {index + 2}.')
-				array = _letterbox(frame[y1:y2, x1:x2])
-				crops[index] = torch.from_numpy(array.transpose(2, 0, 1).copy()).float().div_(255)
+				array = _letterbox(
+					frame[y1:y2, x1:x2], input_channels=input_channels)
+				crops[index] = torch.from_numpy(array.transpose(2, 0, 1).copy())
+			last_frame_number = frame_number
 			completed_frames += 1
 			if completed_frames % progress_interval == 0 or completed_frames == total_frames:
 				print(
@@ -169,6 +225,11 @@ def _load_crops(rows, selected_indices):
 					flush=True,
 				)
 		capture.release()
+		print(
+			f'  Decode strategy: {seek_count} seeks, {forward_count} frames advanced '
+			f'sequentially',
+			flush=True,
+		)
 	if set(crops) != selected:
 		raise RuntimeError('Not all selected identity crops could be decoded.')
 	return crops
@@ -183,6 +244,27 @@ def _augment(batch):
 	batch[flip_mask] = torch.flip(batch[flip_mask], dims=(3,))
 	brightness = 0.85 + 0.3 * torch.rand(batch.shape[0], 1, 1, 1, device=batch.device)
 	return (batch * brightness).clamp_(0, 1)
+
+
+def _crop_batch(crops, indices, device):
+	return torch.stack([crops[index] for index in indices]).to(
+		device=device, dtype=torch.float32).div_(255)
+
+
+def _load_parent_state(model, checkpoint, input_channels):
+	"""Load a parent encoder, adapting its first layer between gray and RGB."""
+	state = checkpoint.get('model_state', checkpoint)
+	state = dict(state)
+	weight_name = 'features.0.weight'
+	if weight_name in state:
+		parent_channels = state[weight_name].shape[1]
+		if parent_channels == 3 and input_channels == 1:
+			state[weight_name] = state[weight_name].sum(dim=1, keepdim=True)
+			print('Adapted RGB parent input weights for grayscale training.', flush=True)
+		elif parent_channels == 1 and input_channels == 3:
+			state[weight_name] = state[weight_name].repeat(1, 3, 1, 1).div(3)
+			print('Adapted grayscale parent input weights for RGB training.', flush=True)
+	model.load_state_dict(state)
 
 
 def _train(model, crops, indices_by_track, negative_pairs, device, epochs, batch_size, rng):
@@ -221,8 +303,10 @@ def _train(model, crops, indices_by_track, negative_pairs, device, epochs, batch
 				second.append(crops[rng.choice(available[track_b])])
 				targets.append(0.0)
 
-			first = _augment(torch.stack(first).to(device))
-			second = _augment(torch.stack(second).to(device))
+			first = _augment(torch.stack(first).to(
+				device=device, dtype=torch.float32).div_(255))
+			second = _augment(torch.stack(second).to(
+				device=device, dtype=torch.float32).div_(255))
 			targets = torch.tensor(targets, device=device)
 			distances = torch.linalg.vector_norm(model(first) - model(second), dim=1)
 			loss = (targets * distances.square()
@@ -249,7 +333,7 @@ def _track_embeddings(model, crops, indices_by_track, device, batch_size):
 			indices = [index for index in indices if index in crops]
 			vectors = []
 			for start in range(0, len(indices), batch_size):
-				batch = torch.stack([crops[index] for index in indices[start:start + batch_size]]).to(device)
+				batch = _crop_batch(crops, indices[start:start + batch_size], device)
 				vectors.append(model(batch).cpu().numpy())
 			mean = np.concatenate(vectors).mean(axis=0)
 			result[track] = mean / max(np.linalg.norm(mean), 1e-12)
@@ -441,13 +525,16 @@ def add_identities_to_overlay(overlay_path, predictions_path, scale_factor=1.0,
 
 def run_contrastive(manifest, output_dir, num_individuals, parent_checkpoint='',
 					epochs=20, device='auto', seed=42, max_crops_per_track=100,
-					batch_size=64, allow_duplicate_assignments=False):
+					batch_size=64, allow_duplicate_assignments=False,
+					max_crops=DEFAULT_MAX_CROPS, use_rgb=False):
 	"""Train, assign identities, and return the prediction CSV path."""
 	_require_torch()
 	if num_individuals < 2:
 		raise ValueError('num_individuals must be at least 2.')
 	if epochs < 1:
 		raise ValueError('epochs must be at least 1.')
+	if max_crops < 0:
+		raise ValueError('max_crops must be zero (unlimited) or positive.')
 	rng = random.Random(seed)
 	random.seed(seed)
 	np.random.seed(seed)
@@ -463,16 +550,22 @@ def run_contrastive(manifest, output_dir, num_individuals, parent_checkpoint='',
 		f'{len(negative_pairs)} coexisting track pairs',
 		flush=True,
 	)
-	selected = _sample_indices(indices_by_track, max_crops_per_track, rng)
-	print(f'Loading {len(selected)} representative identity crops...', flush=True)
-	crops = _load_crops(rows, selected)
+	selected = _sample_indices(indices_by_track, max_crops_per_track, max_crops)
+	input_channels = 3 if use_rgb else 1
+	input_color = 'RGB' if use_rgb else 'grayscale'
+	storage_gib = len(selected) * input_channels * INPUT_SIZE * INPUT_SIZE / 1024 ** 3
+	print(
+		f'Loading {len(selected):,} representative identity crops '
+		f'as {input_color} ({storage_gib:.2f} GiB uint8 storage)...',
+		flush=True,
+	)
+	crops = _load_crops(rows, selected, input_channels)
 	run_device = _device(device)
 	print(f'Using {run_device} for contrastive learning', flush=True)
-	model = IdentityEncoder().to(run_device)
+	model = IdentityEncoder(input_channels=input_channels).to(run_device)
 	if parent_checkpoint:
 		checkpoint = torch.load(parent_checkpoint, map_location=run_device)
-		state = checkpoint.get('model_state', checkpoint)
-		model.load_state_dict(state)
+		_load_parent_state(model, checkpoint, input_channels)
 		print(f'Initialized contrastive model from parent: {parent_checkpoint}', flush=True)
 
 	_train(model, crops, indices_by_track, negative_pairs, run_device, epochs, batch_size, rng)
@@ -481,8 +574,11 @@ def run_contrastive(manifest, output_dir, num_individuals, parent_checkpoint='',
 		'model_state': model.state_dict(),
 		'input_size': INPUT_SIZE,
 		'embedding_dim': EMBEDDING_DIM,
+		'input_channels': input_channels,
+		'input_color': input_color,
 		'num_individuals': num_individuals,
 		'allow_duplicate_assignments': allow_duplicate_assignments,
+		'max_crops': max_crops,
 	}, checkpoint_path)
 
 	print(f'Computing embeddings for {len(indices_by_track)} tracks...', flush=True)
@@ -525,6 +621,14 @@ def main():
 	parser.add_argument('--epochs', type=int, default=20)
 	parser.add_argument('--device', default='auto')
 	parser.add_argument(
+		'--rgb', action='store_true',
+		help='Use RGB crops instead of the default grayscale crops.',
+	)
+	parser.add_argument(
+		'--max-crops', type=int, default=DEFAULT_MAX_CROPS,
+		help='Global representative crop cap; 0 disables the cap.',
+	)
+	parser.add_argument(
 		'--allow-duplicate-assignments', action='store_true',
 		help='Allow tracks visible in the same frame to receive the same identity.',
 	)
@@ -533,6 +637,8 @@ def main():
 		args.manifest, args.output_dir, args.num_individuals,
 		args.parent_checkpoint, args.epochs, args.device,
 		allow_duplicate_assignments=args.allow_duplicate_assignments,
+		max_crops=args.max_crops,
+		use_rgb=args.rgb,
 	)
 
 

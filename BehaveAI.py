@@ -304,6 +304,8 @@ contrastive_n_individuals = 2
 contrastive_parent =
 contrastive_allow_duplicate_assignments = false
 contrastive_omit_identities_from_overlay = false
+contrastive_max_crops = 25000
+contrastive_use_rgb = false
 
 # Batch output and motion sampling
 make_overlay_video = true

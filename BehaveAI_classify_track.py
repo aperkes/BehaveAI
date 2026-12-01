@@ -371,6 +371,8 @@ try:
 		'contrastive_allow_duplicate_assignments', 'false').lower() == 'true'
 	contrastive_omit_identities_from_overlay = config['DEFAULT'].get(
 		'contrastive_omit_identities_from_overlay', 'false').lower() == 'true'
+	contrastive_max_crops = int(config['DEFAULT'].get('contrastive_max_crops', '25000'))
+	contrastive_use_rgb = config['DEFAULT'].get('contrastive_use_rgb', 'false').lower() == 'true'
 	contrastive_parent_value = config['DEFAULT'].get('contrastive_parent', '').strip()
 	contrastive_parent = (
 		resolve_project_path(contrastive_parent_value, '') if contrastive_parent_value else ''
@@ -1238,6 +1240,8 @@ def process_video(file, make_vid=False):
 			parent_checkpoint=contrastive_parent,
 			epochs=contrastive_epochs,
 			allow_duplicate_assignments=contrastive_allow_duplicate_assignments,
+			max_crops=contrastive_max_crops,
+			use_rgb=contrastive_use_rgb,
 		)
 		if make_vid and not contrastive_omit_identities_from_overlay:
 			add_identities_to_overlay(
