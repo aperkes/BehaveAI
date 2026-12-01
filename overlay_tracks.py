@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Render BehaveAI identity predictions over their source video.
+"""Render BehaveAI tracks or identity predictions over their source video.
 
 Example::
 
-    python identity_overlay.py --video input.mp4 --predictions identity_predictions.csv \
+    python overlay_tracks.py --video input.mp4 --tracks identity_predictions.csv \
         --output identities.mp4 -ss 300 -t 60
+
+Raw ``*_tracking.csv`` files are also accepted. Predicted identities are used
+when the input contains them; pass ``--no-identities`` to force track labels.
 
 Times supplied to ``-ss`` and ``-t`` are in seconds. When ``-t`` is omitted,
 rendering continues from the start time to the end of the video.
@@ -46,61 +49,92 @@ def format_duration(seconds):
 	return f'{seconds:d}s'
 
 
-def load_predictions(path, video):
-	"""Load predictions for one source video, indexed by one-based frame number."""
+def load_tracks(path, video, no_identities=False):
+	"""Load track rows for one source video, indexed by one-based frame number."""
 	video = Path(video).resolve()
 	rows_by_frame = defaultdict(list)
 	with Path(path).open(newline='', encoding='utf-8') as handle:
 		reader = csv.DictReader(handle)
-		required = {
-			'source_video', 'frame', 'track_id', 'x1', 'y1', 'x2', 'y2',
-			'predicted_identity',
-		}
-		missing = required.difference(reader.fieldnames or ())
-		if missing:
+		fields = set(reader.fieldnames or ())
+		if 'frame' not in fields:
+			raise ValueError('Track CSV is missing the frame column.')
+		has_bbox = {'x1', 'y1', 'x2', 'y2'}.issubset(fields)
+		has_centroid = {'x', 'y'}.issubset(fields)
+		if not has_bbox and not has_centroid:
 			raise ValueError(
-				f"Prediction CSV is missing columns: {', '.join(sorted(missing))}"
+				'Track CSV needs either x1,y1,x2,y2 boxes or x,y centroids.'
 			)
+		track_field = next(
+			(name for name in ('track_id', 'original_id', 'id') if name in fields),
+			None,
+		)
+		if track_field is None:
+			raise ValueError('Track CSV is missing a track_id, original_id, or id column.')
+		use_identities = 'predicted_identity' in fields and not no_identities
 		for row in reader:
-			if Path(row['source_video']).resolve() != video:
+			if row.get('source_video') and Path(row['source_video']).resolve() != video:
 				continue
-			rows_by_frame[int(row['frame'])].append({
-				'track_id': row['track_id'],
-				'identity': int(row['predicted_identity']),
-				'bbox': tuple(
+			detection = {
+				'track_id': row[track_field],
+				'identity': int(row['predicted_identity']) if use_identities else None,
+			}
+			if has_bbox:
+				detection['bbox'] = tuple(
 					int(float(row[name])) for name in ('x1', 'y1', 'x2', 'y2')
-				),
-			})
+				)
+			else:
+				detection['centroid'] = tuple(
+					int(round(float(row[name]))) for name in ('x', 'y')
+				)
+			rows_by_frame[int(row['frame'])].append(detection)
 	if not rows_by_frame:
-		raise ValueError(f'No predictions in {path} match source video {video}')
-	return rows_by_frame
+		raise ValueError(f'No tracks in {path} match source video {video}')
+	return rows_by_frame, use_identities
 
 
 def draw_label(frame, detection, show_track_ids=False):
-	x1, y1, x2, y2 = detection['bbox']
 	identity = detection['identity']
-	if identity < 0:
+	track_id = detection['track_id']
+	if identity is not None and identity < 0:
 		color = (150, 150, 150)
 		label = 'ID ?'
-	else:
+	elif identity is not None:
 		color = COLORS[identity % len(COLORS)]
 		label = f'ID {identity}'
-	if show_track_ids:
-		label += f"  track {detection['track_id']}"
+	else:
+		try:
+			color_index = int(float(track_id))
+		except (TypeError, ValueError):
+			color_index = sum(ord(character) for character in str(track_id))
+		color = COLORS[color_index % len(COLORS)]
+		label = f'Track {track_id}'
+	if show_track_ids and identity is not None:
+		label += f'  track {track_id}'
 
 	height, width = frame.shape[:2]
-	x1 = max(0, min(width - 1, x1))
-	x2 = max(0, min(width - 1, x2))
-	y1 = max(0, min(height - 1, y1))
-	y2 = max(0, min(height - 1, y2))
 	thickness = max(2, round(min(width, height) / 700))
 	font_scale = max(0.5, min(width, height) / 1400)
-	cv2.rectangle(frame, (x1, y1), (x2, y2), color, thickness)
+	if 'bbox' in detection:
+		x1, y1, x2, y2 = detection['bbox']
+		x1 = max(0, min(width - 1, x1))
+		x2 = max(0, min(width - 1, x2))
+		y1 = max(0, min(height - 1, y1))
+		y2 = max(0, min(height - 1, y2))
+		cv2.rectangle(frame, (x1, y1), (x2, y2), color, thickness)
+		text_x, label_anchor_y = x1, y1
+	else:
+		x, y = detection['centroid']
+		x = max(0, min(width - 1, x))
+		y = max(0, min(height - 1, y))
+		radius = max(4, thickness * 2)
+		cv2.circle(frame, (x, y), radius, color, -1)
+		text_x, label_anchor_y = min(width - 1, x + radius + 2), y
 
 	(text_width, text_height), baseline = cv2.getTextSize(
 		label, cv2.FONT_HERSHEY_SIMPLEX, font_scale, thickness)
-	text_x = x1
-	text_y = max(text_height + baseline + 2, y1)
+	text_x = max(0, min(width - text_width - 6, text_x))
+	text_y = max(text_height + baseline + 2, label_anchor_y)
+	text_y = min(height - 3, text_y)
 	cv2.rectangle(
 		frame,
 		(text_x, text_y - text_height - baseline - 4),
@@ -130,7 +164,9 @@ def render_overlay(args):
 	output_path = Path(args.output)
 	if output_path.resolve() == video_path:
 		raise ValueError('Output path must differ from the source video')
-	predictions = load_predictions(args.predictions, video_path)
+	tracks, use_identities = load_tracks(args.tracks, video_path, args.no_identities)
+	mode = 'identities' if use_identities else 'tracks'
+	print(f'Rendering {mode} from {args.tracks}', flush=True)
 
 	capture = cv2.VideoCapture(str(video_path))
 	if not capture.isOpened():
@@ -176,7 +212,7 @@ def render_overlay(args):
 			if not ok:
 				print(f'Warning: decoding stopped at frame {zero_based_frame + 1}')
 				break
-			for detection in predictions.get(zero_based_frame + 1, ()):
+			for detection in tracks.get(zero_based_frame + 1, ()):
 				draw_label(frame, detection, args.show_track_ids)
 			writer.write(frame)
 			completed += 1
@@ -197,18 +233,18 @@ def render_overlay(args):
 		capture.release()
 		writer.release()
 
-	print(f'Saved identity overlay: {output_path}')
+	print(f'Saved track overlay: {output_path}')
 
 
 def build_parser():
 	parser = argparse.ArgumentParser(
-		description='Overlay predicted identities and bounding boxes on a video.',
+		description='Overlay raw tracks or predicted identities on a video.',
 		formatter_class=argparse.ArgumentDefaultsHelpFormatter,
 	)
 	parser.add_argument('--video', required=True, help='source video')
 	parser.add_argument(
-		'--predictions', required=True,
-		help='identity_predictions.csv produced by contrastive_identity.py',
+		'--tracks', '--predictions', dest='tracks', required=True,
+		help='raw tracking CSV or identity_predictions.csv',
 	)
 	parser.add_argument('--output', required=True, help='output overlay video')
 	parser.add_argument('-ss', type=float, default=0.0, help='start time in seconds')
@@ -223,6 +259,10 @@ def build_parser():
 	parser.add_argument(
 		'--show-track-ids', action='store_true',
 		help='include source track IDs alongside predicted identities',
+	)
+	parser.add_argument(
+		'--no-identities', action='store_true',
+		help='show track IDs even when predicted identities are available',
 	)
 	return parser
 
