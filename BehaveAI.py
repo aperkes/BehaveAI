@@ -9,7 +9,9 @@ BehaveAI Launcher (project-aware)
 - Launches scripts with the project's directory as cwd and passes the project path as argument
 
 """
+import argparse
 import tkinter as tk
+import tkinter.font as tkfont
 from tkinter import scrolledtext, Button, Frame, ttk, simpledialog, messagebox
 import subprocess
 import threading
@@ -22,6 +24,31 @@ from pathlib import Path
 import configparser
 
 # -------------------------- utils --------------------------
+
+def parse_args():
+	parser = argparse.ArgumentParser(description='Launch the BehaveAI project interface.')
+	parser.add_argument(
+		'--ui-font-size', type=int,
+		help='Font size in points for the main BehaveAI launcher.',
+	)
+	args = parser.parse_args()
+	if args.ui_font_size is not None and args.ui_font_size < 1:
+		parser.error('--ui-font-size must be at least 1')
+	return args
+
+
+def configure_ui_font(size):
+	if size is None:
+		return
+	for name in (
+		'TkDefaultFont', 'TkTextFont', 'TkFixedFont', 'TkMenuFont',
+		'TkHeadingFont', 'TkCaptionFont', 'TkSmallCaptionFont',
+		'TkIconFont', 'TkTooltipFont',
+	):
+		try:
+			tkfont.nametofont(name).configure(size=size)
+		except tk.TclError:
+			pass
 
 def is_progress_line(s: str) -> bool:
 	# legacy progress bar pattern (kept for older tools)
@@ -448,6 +475,8 @@ motion_frame_gap = 1
 # --------------------- main ---------------------
 
 if __name__ == "__main__":
+	args = parse_args()
 	root = tk.Tk()
+	configure_ui_font(args.ui_font_size)
 	app = ScriptRunnerApp(root)
 	root.mainloop()
