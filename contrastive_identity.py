@@ -3947,6 +3947,7 @@ def run_contrastive(
     allow_duplicate_assignments=False,
     max_crops=250_000,
     use_rgb=False,
+    use_median_background=False,
 ):
     """Compatibility entry point used by BehaveAI's batch classifier."""
     del max_crops_per_track, batch_size  # Replaced by global caps/idTracker pair batches.
@@ -3971,6 +3972,8 @@ def run_contrastive(
         str(max_crops),
         "--input-color",
         "rgb" if use_rgb else "grayscale",
+        "--background-subtraction",
+        "median" if use_median_background else "none",
     ]
     if parent_checkpoint:
         arguments.extend(("--init-checkpoint", str(parent_checkpoint)))

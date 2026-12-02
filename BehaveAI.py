@@ -333,6 +333,7 @@ contrastive_allow_duplicate_assignments = false
 contrastive_omit_identities_from_overlay = false
 contrastive_max_crops = 250000
 contrastive_use_rgb = false
+contrastive_median_background = false
 contrastive_epochs = 30
 
 # Batch output and motion sampling

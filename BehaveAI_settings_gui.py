@@ -432,6 +432,7 @@ class SettingsEditorApp(tk.Tk):
 		self.contrastive_omit_overlay_identities_var = tk.BooleanVar(value=False)
 		self.contrastive_max_crops_var = tk.IntVar(value=250000)
 		self.contrastive_use_rgb_var = tk.BooleanVar(value=False)
+		self.contrastive_median_background_var = tk.BooleanVar(value=False)
 		self.contrastive_epochs_var = tk.IntVar(value=30)
 
 		self.cfg = configparser.ConfigParser()
@@ -887,17 +888,25 @@ class SettingsEditorApp(tk.Tk):
 		)
 		self.contrastive_use_rgb_check.grid(
 			row=8, column=0, columnspan=3, sticky='w', padx=8, pady=(12, 0))
+		self.contrastive_median_background_check = ttk.Checkbutton(
+			tab_contrastive,
+			text='Use median background subtraction',
+			variable=self.contrastive_median_background_var,
+			command=self._set_dirty,
+		)
+		self.contrastive_median_background_check.grid(
+			row=9, column=0, columnspan=3, sticky='w', padx=8, pady=(12, 0))
 		self.contrastive_epochs_label = ttk.Label(
 			tab_contrastive, text='Training epochs')
 		self.contrastive_epochs_label.grid(
-			row=9, column=0, sticky='w', padx=8, pady=(12, 0))
+			row=10, column=0, sticky='w', padx=8, pady=(12, 0))
 		self.contrastive_epochs_spinbox = ttk.Spinbox(
 			tab_contrastive, from_=1, to=10000,
 			textvariable=self.contrastive_epochs_var, width=8,
 			command=self._set_dirty,
 		)
 		self.contrastive_epochs_spinbox.grid(
-			row=9, column=1, sticky='w', padx=8, pady=(12, 0))
+			row=10, column=1, sticky='w', padx=8, pady=(12, 0))
 		tab_contrastive.columnconfigure(1, weight=1)
 		self.contrastive_parent_var.trace_add('write', lambda *a: self._set_dirty())
 		self._update_contrastive_controls()
@@ -1065,6 +1074,8 @@ class SettingsEditorApp(tk.Tk):
 			int(d.get('contrastive_max_crops', fallback='250000')))
 		self.contrastive_use_rgb_var.set(self._str_to_bool(
 			d.get('contrastive_use_rgb', fallback='false')))
+		self.contrastive_median_background_var.set(self._str_to_bool(
+			d.get('contrastive_median_background', fallback='false')))
 		self.contrastive_epochs_var.set(
 			int(d.get('contrastive_epochs', fallback='30')))
 		self._update_contrastive_controls()
@@ -1109,7 +1120,7 @@ class SettingsEditorApp(tk.Tk):
 			self.contrastive_parent_button, self.contrastive_allow_duplicates_check,
 			self.contrastive_omit_overlay_identities_check,
 			self.contrastive_max_crops_label, self.contrastive_max_crops_spinbox,
-			self.contrastive_use_rgb_check,
+			self.contrastive_use_rgb_check, self.contrastive_median_background_check,
 			self.contrastive_epochs_label, self.contrastive_epochs_spinbox,
 		):
 			widget.configure(state=state)
@@ -1478,6 +1489,8 @@ class SettingsEditorApp(tk.Tk):
 		new_default['contrastive_max_crops'] = str(self.contrastive_max_crops_var.get())
 		new_default['contrastive_use_rgb'] = str(
 			self.contrastive_use_rgb_var.get()).lower()
+		new_default['contrastive_median_background'] = str(
+			self.contrastive_median_background_var.get()).lower()
 		new_default['contrastive_epochs'] = str(self.contrastive_epochs_var.get())
 
 		# ---- write kalman section (unchanged logic) ----

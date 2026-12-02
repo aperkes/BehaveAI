@@ -29,3 +29,55 @@ caps, and parent-checkpoint initialization remain configurable through BehaveAI.
 Minimalist encoder checkpoints are not architecture-compatible with the ResNet18
 and cannot be used as parents. Parent checkpoints produced by the idTracker-inspired
 pipeline remain compatible, including automatic grayscale/RGB first-layer adaptation.
+
+## Accuracy improvement roadmap
+
+These improvements should be evaluated one at a time against the same manually
+labelled test subset so that their individual effects can be measured. The list is
+ordered roughly from the easiest or most fundamental changes to the more involved
+idTracker-style additions.
+
+1. **Increase crop coverage and validate earlier (implemented).** Raise both the
+   training and embedding crop caps to 250,000, and begin validation after one
+   validation interval. These are now the defaults; the caps still protect memory
+   by sampling rather than retaining an unlimited number of crops.
+
+2. **Compare grayscale and RGB input.** Grayscale is now the default and can
+   suppress irrelevant lighting, background-colour, and white-balance variation.
+   RGB remains available in the GUI for animals whose stable colour or pigment
+   differences provide useful identity information. Compare both modes on the same
+   labelled subset rather than assuming either will always be superior.
+
+3. **Evaluate median-background suppression (available).** The contrastive CLI and
+   BehaveAI GUI can mask static background pixels using a video-wide median
+   background. This may prevent the network from learning arena location or static
+   texture instead of the animal; its effect on accuracy still needs evaluation.
+
+4. **Improve detection recall.** Missed animals shorten identity fragments and
+   remove useful simultaneous-observation constraints. Test a lower detection
+   threshold or other detector tuning while monitoring false positives. Training
+   frames do not require every individual to be visible; each usable fragment and
+   co-occurring pair still contributes evidence.
+
+5. **Prefer track breaks over identity switches.** Tune tracking association
+   conservatively so uncertain encounters produce separate fragments instead of a
+   single track containing two identities. Contrastive re-identification can join
+   fragments later, whereas an undetected switch creates incorrect positive pairs
+   and contaminates the training set.
+
+6. **Reject or down-weight contaminated crops.** Filter samples with strong box
+   overlap, unusually close centres, low detector confidence, or abrupt changes in
+   box size. Rectangular boxes can include another individual during encounters,
+   making those crops especially dangerous as identity supervision.
+
+7. **Improve crop normalization and augmentation.** Test consistent padding and
+   larger network inputs such as 128 or 160 pixels, along with restrained
+   translation, scale, blur, and exposure augmentation. Motion-based orientation
+   normalization could also reduce pose variation, while preserving the natural
+   180-degree ambiguity when heading is uncertain.
+
+8. **Add confidence-based identity accumulation.** Iteratively accept only
+   high-confidence fragments, use them as expanded supervision, fine-tune, and
+   repeat. Ambiguous fragments should remain unassigned (`-1`) instead of being
+   forced into an identity. This is the largest proposed step toward the full
+   idtracker.ai identity-accumulation strategy.
