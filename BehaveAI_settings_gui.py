@@ -577,6 +577,15 @@ class SettingsEditorApp(tk.Tk):
 		self._update_box_shape_dependent_widgets()
 		self._set_dirty()
 
+	def _on_pytorch_batching_changed(self):
+		self._update_pytorch_batching_controls()
+		self._set_dirty()
+
+	def _update_pytorch_batching_controls(self):
+		state = 'normal' if self.use_pytorch_batching_var.get() else 'disabled'
+		self.pytorch_batch_size_label.configure(state=state)
+		self.pytorch_batch_size_spinbox.configure(state=state)
+
 	def _update_box_shape_dependent_widgets(self):
 		oriented = self.box_shape_var.get() != 'boxes'
 		self.primary_classifier_combo['values'] = OBB_CLASSIFIER_OPTIONS if oriented else CLASSIFIER_OPTIONS
@@ -761,6 +770,25 @@ class SettingsEditorApp(tk.Tk):
 
 		self.use_ncnn_var = tk.BooleanVar(value=False)
 		ttk.Checkbutton(tab3, text='use_ncnn', variable=self.use_ncnn_var, command=self._set_dirty).grid(row=6, column=0, sticky='w', padx=8, pady=(8,0))
+
+		self.use_pytorch_batching_var = tk.BooleanVar(value=False)
+		self.use_pytorch_batching_check = ttk.Checkbutton(
+			tab3,
+			text='Batch PyTorch primary inference',
+			variable=self.use_pytorch_batching_var,
+			command=self._on_pytorch_batching_changed,
+		)
+		self.use_pytorch_batching_check.grid(
+			row=7, column=0, sticky='w', padx=8, pady=(8,0))
+		self.pytorch_batch_size_var = tk.IntVar(value=16)
+		self.pytorch_batch_size_label = ttk.Label(tab3, text='PyTorch batch size')
+		self.pytorch_batch_size_label.grid(row=7, column=1, sticky='w', padx=8, pady=(8,0))
+		self.pytorch_batch_size_spinbox = ttk.Spinbox(
+			tab3, from_=1, to=1024, textvariable=self.pytorch_batch_size_var,
+			width=8, command=self._set_dirty,
+		)
+		self.pytorch_batch_size_spinbox.grid(
+			row=7, column=2, sticky='w', padx=8, pady=(8,0))
 
 		ttk.Label(tab3, text='Primary confidence thresh').grid(row=8, column=0, sticky='w', padx=8, pady=(6,0))
 		self.primary_conf_var = tk.DoubleVar(value=0.5)
@@ -1047,6 +1075,10 @@ class SettingsEditorApp(tk.Tk):
 		self.secondary_classifier_var.set(d.get('secondary_classifier', fallback='yolo26n-cls.pt'))
 		self.secondary_epochs_var.set(int(d.get('secondary_epochs', fallback='100')))
 		self.use_ncnn_var.set(self._str_to_bool(d.get('use_ncnn', fallback='false')))
+		self.use_pytorch_batching_var.set(self._str_to_bool(
+			d.get('use_pytorch_batching', fallback='false')))
+		self.pytorch_batch_size_var.set(int(d.get('pytorch_batch_size', fallback='16')))
+		self._update_pytorch_batching_controls()
 		self.primary_conf_var.set(float(d.get('primary_conf_thresh', fallback='0.5')))
 		self.secondary_conf_var.set(float(d.get('secondary_conf_thresh', fallback='0.5')))
 		self.dominant_source_var.set(d.get('dominant_source', fallback='motion'))
@@ -1323,6 +1355,21 @@ class SettingsEditorApp(tk.Tk):
 	def on_save(self):
 		# ---- validation ----
 		try:
+			pytorch_batch_size = self.pytorch_batch_size_var.get()
+		except tk.TclError:
+			messagebox.showwarning(
+				'Invalid inference settings', 'PyTorch batch size must be a whole number.')
+			return
+		if pytorch_batch_size < 1:
+			messagebox.showwarning(
+				'Invalid inference settings', 'PyTorch batch size must be at least 1.')
+			return
+		if self.use_pytorch_batching_var.get() and self.use_ncnn_var.get():
+			messagebox.showwarning(
+				'Invalid inference settings',
+				'PyTorch batching and NCNN cannot be enabled at the same time.')
+			return
+		try:
 			motion_frame_gap = self.motion_frame_gap_var.get()
 		except tk.TclError:
 			messagebox.showwarning(
@@ -1468,6 +1515,9 @@ class SettingsEditorApp(tk.Tk):
 		new_default['secondary_classifier'] = self.secondary_classifier_var.get()
 		new_default['secondary_epochs'] = str(self.secondary_epochs_var.get())
 		new_default['use_ncnn'] = str(self.use_ncnn_var.get()).lower()
+		new_default['use_pytorch_batching'] = str(
+			self.use_pytorch_batching_var.get()).lower()
+		new_default['pytorch_batch_size'] = str(self.pytorch_batch_size_var.get())
 		new_default['primary_conf_thresh'] = str(self.primary_conf_var.get())
 		new_default['secondary_conf_thresh'] = str(self.secondary_conf_var.get())
 	

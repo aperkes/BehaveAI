@@ -60,3 +60,12 @@ Tracking CSV output is always created. Add `--make-vid` to create the detected o
 video, and use `--motion-skip N` to compare motion-history frames separated by `N`
 skipped source frames independently of the normal output `frame_skip`. The settings GUI
 provides the same controls as “Motion frame gap” and “Create detected overlay video”.
+
+### Optional PyTorch detector batching
+
+The settings GUI can batch primary-detector inference for offline batch classification.
+Enable “Batch PyTorch primary inference” under **Model type** and select a batch size
+(default 16). Decoded frames are submitted to each enabled primary detector together,
+but motion-history updates, secondary classification, tracking, CSV output, and overlays
+are still processed in source-frame order. Existing projects default to unbatched
+inference. PyTorch batching and NCNN are mutually exclusive.

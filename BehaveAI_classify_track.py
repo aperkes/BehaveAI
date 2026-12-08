@@ -13,6 +13,7 @@ import subprocess
 # ~ import config_watcher
 import sys
 import box_geometry as bg
+from inference_backend import predict_ordered_batch
 from kalman_tracker import KalmanTracker
 from motion_processor import MotionProcessor
 
@@ -347,6 +348,13 @@ try:
 	chromatic_tail_only = config['DEFAULT']['chromatic_tail_only'].lower()
 	rgb_multipliers = [float(x) for x in config['DEFAULT']['rgb_multipliers'].split(',')]
 	use_ncnn = config['DEFAULT']['use_ncnn'].lower()
+	use_pytorch_batching = config['DEFAULT'].get(
+		'use_pytorch_batching', 'false').lower() == 'true'
+	pytorch_batch_size = int(config['DEFAULT'].get('pytorch_batch_size', '16'))
+	if pytorch_batch_size < 1:
+		raise ValueError('pytorch_batch_size must be at least 1')
+	if use_pytorch_batching and use_ncnn == 'true':
+		raise ValueError('PyTorch batching cannot be enabled while use_ncnn is true')
 	primary_conf_thresh = float(config['DEFAULT'].get('primary_conf_thresh', '0.5'))
 	secondary_conf_thresh = float(config['DEFAULT'].get('secondary_conf_thresh', '0.5'))
 	# tracking thresholds are ratios of each track/detection's own estimated body scale
@@ -798,13 +806,13 @@ def process_video(file, make_vid=False):
 		if use_ncnn == 'true':
 			model_static = load_model_with_ncnn_preference(primary_static_model_path, detect_task)
 		else:
-			model_static = YOLO(primary_static_model_path)
+			model_static = YOLO(primary_static_model_path, task=detect_task)
 
 	if primary_motion_classes[0] != '0':
 		if use_ncnn == 'true':
 			model_motion = load_model_with_ncnn_preference(primary_motion_model_path, detect_task)
 		else:
-			model_motion = YOLO(primary_motion_model_path)
+			model_motion = YOLO(primary_motion_model_path, task=detect_task)
 		
 		
 	tracker = KalmanTracker(match_distance_ratio, delete_after_missed,
@@ -854,35 +862,79 @@ def process_video(file, make_vid=False):
 	current_fps = 0.0
 	print_tick = 0
 	start_time = time.time()
+	inference_batch_size = pytorch_batch_size if use_pytorch_batching else 1
+	print(
+		f"Primary inference: backend={'PyTorch batched' if use_pytorch_batching else ('NCNN' if use_ncnn == 'true' else 'PyTorch')}, "
+		f"batch={inference_batch_size}",
+		flush=True,
+	)
 
-	frame_count = 0
-	
-	while True:
-		ret, raw_frame = cap.read()
-		if not ret: break
-		frame_idx += 1
-		if scale_factor != 1.0:
-			raw_frame = cv2.resize(raw_frame, None, fx=scale_factor, fy=scale_factor)
-		motion_candidate = (
-			motion_processor.update(raw_frame)
-			if primary_motion_classes[0] != '0'
-			else None
+	def infer_pending(samples):
+		static_results = (
+			predict_ordered_batch(
+				model_static, [sample[1] for sample in samples], primary_conf_thresh)
+			if primary_static_classes[0] != '0'
+			else [None] * len(samples)
 		)
-		if frame_count == 0:
-			frame = raw_frame.copy() if make_vid else raw_frame
-			if primary_motion_classes[0] != '0' and motion_candidate is None:
-				frame_count += 1
-				if frame_count > frame_skip:
-					frame_count = 0
-				continue
-			motion_image = motion_candidate
+		motion_results = (
+			predict_ordered_batch(
+				model_motion, [sample[2] for sample in samples], primary_conf_thresh)
+			if primary_motion_classes[0] != '0'
+			else [None] * len(samples)
+		)
+		return zip(samples, static_results, motion_results)
+
+	def primary_inference_samples():
+		"""Decode in order, batch only primary inference, and yield ordered results."""
+		pending = []
+		source_frame = 0
+		frame_count = 0
+		while True:
+			ret, raw_frame = cap.read()
+			if not ret:
+				break
+			source_frame += 1
+			if scale_factor != 1.0:
+				raw_frame = cv2.resize(
+					raw_frame, None, fx=scale_factor, fy=scale_factor)
+			motion_image = (
+				motion_processor.update(raw_frame)
+				if primary_motion_classes[0] != '0'
+				else None
+			)
+			if frame_count == 0 and not (
+				primary_motion_classes[0] != '0' and motion_image is None
+			):
+				pending.append((source_frame, raw_frame, motion_image))
+				if len(pending) >= inference_batch_size:
+					yield from infer_pending(pending)
+					pending.clear()
+			frame_count += 1
+			if frame_count > frame_skip:
+				frame_count = 0
+		if pending:
+			yield from infer_pending(pending)
+
+	for sample, static_result, motion_result in primary_inference_samples():
+		frame_idx, raw_frame, motion_image = sample
+		frame = raw_frame.copy() if make_vid else raw_frame
+		# Detector batches return in source order; everything below remains stateful
+		# and is deliberately applied one frame at a time.
+		if (
+			static_result is not None
+			or motion_result is not None
+			or (
+				primary_static_classes[0] == '0'
+				and primary_motion_classes[0] == '0'
+			)
+		):
 	
 			# Collect all primary detections
 			all_detections = []
 			
 			# Primary static detection
 			if primary_static_classes[0] != '0':
-				results_static = model_static.predict(frame, conf=primary_conf_thresh, verbose=False)
+				results_static = [static_result]
 				if oriented:
 					obb = results_static[0].obb
 					if obb is not None:
@@ -920,7 +972,7 @@ def process_video(file, make_vid=False):
 
 			# Primary motion detection
 			if primary_motion_classes[0] != '0':
-				results_motion = model_motion.predict(motion_image, conf=primary_conf_thresh, verbose=False)
+				results_motion = [motion_result]
 				if oriented:
 					obb = results_motion[0].obb
 					if obb is not None:
@@ -1219,11 +1271,6 @@ def process_video(file, make_vid=False):
 				print_tick = 0
 			current_frame += 1
 			print_tick += 1
-
-		frame_count += 1
-		
-		if frame_count > frame_skip:
-			frame_count = 0
 
 	cap.release()
 	if writer is not None:
