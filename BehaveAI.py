@@ -339,6 +339,7 @@ contrastive_epochs = 30
 # Batch output and motion sampling
 make_overlay_video = true
 motion_frame_gap = 1
+inference_backend = pytorch
 use_pytorch_batching = false
 pytorch_batch_size = 16
 

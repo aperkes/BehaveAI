@@ -2,7 +2,11 @@ import unittest
 
 import numpy as np
 
-from inference_backend import predict_ordered_batch
+from inference_backend import (
+    inference_device,
+    predict_ordered_batch,
+    resolve_inference_backend,
+)
 
 
 class FakeModel:
@@ -45,6 +49,30 @@ class OrderedBatchTests(unittest.TestCase):
 
         with self.assertRaisesRegex(RuntimeError, "1 results for 2 input images"):
             predict_ordered_batch(FakeModel(drop_last=True), images, 0.5)
+
+    def test_mps_device_is_forwarded(self):
+        image = np.zeros((2, 2, 3), dtype=np.uint8)
+        model = FakeModel()
+
+        predict_ordered_batch(model, [image], 0.5, device="mps")
+
+        self.assertEqual(model.calls[0][1]["device"], "mps")
+
+
+class BackendResolutionTests(unittest.TestCase):
+    def test_explicit_backend_wins_over_legacy_ncnn(self):
+        settings = {"inference_backend": "mps", "use_ncnn": "true"}
+
+        self.assertEqual(resolve_inference_backend(settings), "mps")
+        self.assertEqual(inference_device("mps"), "mps")
+
+    def test_legacy_ncnn_remains_supported(self):
+        self.assertEqual(resolve_inference_backend({"use_ncnn": "true"}), "ncnn")
+        self.assertEqual(resolve_inference_backend({"use_ncnn": "false"}), "pytorch")
+
+    def test_invalid_backend_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "inference_backend must be one of"):
+            resolve_inference_backend({"inference_backend": "metal"})
 
 
 if __name__ == "__main__":

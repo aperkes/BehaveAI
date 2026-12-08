@@ -13,7 +13,12 @@ import subprocess
 # ~ import config_watcher
 import sys
 import box_geometry as bg
-from inference_backend import predict_ordered_batch
+from inference_backend import (
+	inference_device,
+	predict_ordered_batch,
+	require_backend_available,
+	resolve_inference_backend,
+)
 from kalman_tracker import KalmanTracker
 from motion_processor import MotionProcessor
 
@@ -347,14 +352,16 @@ try:
 	strategy = config['DEFAULT'].get('strategy', 'exponential')
 	chromatic_tail_only = config['DEFAULT']['chromatic_tail_only'].lower()
 	rgb_multipliers = [float(x) for x in config['DEFAULT']['rgb_multipliers'].split(',')]
-	use_ncnn = config['DEFAULT']['use_ncnn'].lower()
+	inference_backend = resolve_inference_backend(config['DEFAULT'])
+	inference_runtime_device = inference_device(inference_backend)
+	use_ncnn = 'true' if inference_backend == 'ncnn' else 'false'
 	use_pytorch_batching = config['DEFAULT'].get(
 		'use_pytorch_batching', 'false').lower() == 'true'
 	pytorch_batch_size = int(config['DEFAULT'].get('pytorch_batch_size', '16'))
 	if pytorch_batch_size < 1:
 		raise ValueError('pytorch_batch_size must be at least 1')
-	if use_pytorch_batching and use_ncnn == 'true':
-		raise ValueError('PyTorch batching cannot be enabled while use_ncnn is true')
+	if use_pytorch_batching and inference_backend == 'ncnn':
+		raise ValueError('PyTorch batching cannot be enabled with inference_backend=ncnn')
 	primary_conf_thresh = float(config['DEFAULT'].get('primary_conf_thresh', '0.5'))
 	secondary_conf_thresh = float(config['DEFAULT'].get('secondary_conf_thresh', '0.5'))
 	# tracking thresholds are ratios of each track/detection's own estimated body scale
@@ -404,6 +411,8 @@ except KeyError as e:
 
 
 # Validate configuration
+
+require_backend_available(inference_backend)
 
 if len(primary_motion_classes) != len(primary_motion_colors) or len(primary_motion_classes) != len(primary_motion_hotkeys):
 	raise ValueError("Primary motion classes, colors and hotkeys must match in configuration.")
@@ -735,7 +744,10 @@ def _orient_confs(model, images):
 		return [0.0] * len(images)
 	if any(img is None or img.size == 0 for img in images):
 		return [0.0] * len(images)
-	results = model.predict(images, verbose=False)
+	predict_options = {'verbose': False}
+	if inference_runtime_device is not None:
+		predict_options['device'] = inference_runtime_device
+	results = model.predict(images, **predict_options)
 	return [
 		0.0 if result.probs is None else float(result.probs.data[correct_idx])
 		for result in results
@@ -864,7 +876,7 @@ def process_video(file, make_vid=False):
 	start_time = time.time()
 	inference_batch_size = pytorch_batch_size if use_pytorch_batching else 1
 	print(
-		f"Primary inference: backend={'PyTorch batched' if use_pytorch_batching else ('NCNN' if use_ncnn == 'true' else 'PyTorch')}, "
+		f"Primary inference: backend={inference_backend.upper()}, "
 		f"batch={inference_batch_size}",
 		flush=True,
 	)
@@ -872,13 +884,15 @@ def process_video(file, make_vid=False):
 	def infer_pending(samples):
 		static_results = (
 			predict_ordered_batch(
-				model_static, [sample[1] for sample in samples], primary_conf_thresh)
+				model_static, [sample[1] for sample in samples], primary_conf_thresh,
+				device=inference_runtime_device)
 			if primary_static_classes[0] != '0'
 			else [None] * len(samples)
 		)
 		motion_results = (
 			predict_ordered_batch(
-				model_motion, [sample[2] for sample in samples], primary_conf_thresh)
+				model_motion, [sample[2] for sample in samples], primary_conf_thresh,
+				device=inference_runtime_device)
 			if primary_motion_classes[0] != '0'
 			else [None] * len(samples)
 		)
@@ -1083,7 +1097,10 @@ def process_video(file, make_vid=False):
 					
 					# Run secondary classification if we have a model and valid crop
 					if sec_model and crop is not None and crop.size > 0:
-						sec_results = sec_model.predict(crop, verbose=False)
+						predict_options = {'verbose': False}
+						if inference_runtime_device is not None:
+							predict_options['device'] = inference_runtime_device
+						sec_results = sec_model.predict(crop, **predict_options)
 						if sec_results[0].probs is not None:
 							secondary_class_idx = sec_results[0].probs.top1
 							secondary_conf = sec_results[0].probs.top1conf.item()

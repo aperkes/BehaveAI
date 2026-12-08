@@ -1074,7 +1074,12 @@ class SettingsEditorApp(tk.Tk):
 		self.primary_epochs_var.set(int(d.get('primary_epochs', fallback='100')))
 		self.secondary_classifier_var.set(d.get('secondary_classifier', fallback='yolo26n-cls.pt'))
 		self.secondary_epochs_var.set(int(d.get('secondary_epochs', fallback='100')))
-		self.use_ncnn_var.set(self._str_to_bool(d.get('use_ncnn', fallback='false')))
+		self._inference_backend_setting = d.get(
+			'inference_backend', fallback='').strip().lower()
+		if self._inference_backend_setting:
+			self.use_ncnn_var.set(self._inference_backend_setting == 'ncnn')
+		else:
+			self.use_ncnn_var.set(self._str_to_bool(d.get('use_ncnn', fallback='false')))
 		self.use_pytorch_batching_var.set(self._str_to_bool(
 			d.get('use_pytorch_batching', fallback='false')))
 		self.pytorch_batch_size_var.set(int(d.get('pytorch_batch_size', fallback='16')))
@@ -1515,6 +1520,15 @@ class SettingsEditorApp(tk.Tk):
 		new_default['secondary_classifier'] = self.secondary_classifier_var.get()
 		new_default['secondary_epochs'] = str(self.secondary_epochs_var.get())
 		new_default['use_ncnn'] = str(self.use_ncnn_var.get()).lower()
+		if (
+			self._inference_backend_setting == 'mps'
+			and not self.use_ncnn_var.get()
+		):
+			new_default['inference_backend'] = 'mps'
+		else:
+			new_default['inference_backend'] = (
+				'ncnn' if self.use_ncnn_var.get() else 'pytorch')
+		self._inference_backend_setting = new_default['inference_backend']
 		new_default['use_pytorch_batching'] = str(
 			self.use_pytorch_batching_var.get()).lower()
 		new_default['pytorch_batch_size'] = str(self.pytorch_batch_size_var.get())

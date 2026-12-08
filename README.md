@@ -69,3 +69,18 @@ Enable “Batch PyTorch primary inference” under **Model type** and select a b
 but motion-history updates, secondary classification, tracking, CSV output, and overlays
 are still processed in source-frame order. Existing projects default to unbatched
 inference. PyTorch batching and NCNN are mutually exclusive.
+
+### Apple-silicon tracking
+
+Apple-silicon projects can select the PyTorch MPS device by adding this setting to
+`BehaveAI_settings.ini`:
+
+```ini
+inference_backend = mps
+```
+
+Accepted values are `pytorch`, `mps`, and `ncnn`. The setting applies to primary,
+secondary, and head/tail orientation inference in batch and live tracking. MPS can be
+combined with primary-detector batching. The settings editor does not currently expose
+the backend selector, but it preserves a manually configured `mps` value when saving.
+Older projects without `inference_backend` continue to use `use_ncnn` as before.

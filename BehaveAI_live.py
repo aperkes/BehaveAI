@@ -18,6 +18,11 @@ import subprocess
 # Shared with BehaveAI_classify_track.py so live capture and batch processing track and merge
 # detections identically (single implementations of each - see CLAUDE.md)
 import box_geometry as bg
+from inference_backend import (
+	inference_device,
+	require_backend_available,
+	resolve_inference_backend,
+)
 from kalman_tracker import KalmanTracker
 from motion_processor import MotionProcessor
 
@@ -232,7 +237,9 @@ try:
 	dominant_source   = config['DEFAULT']['dominant_source'].lower()
 
 	scale_factor       = float(config['DEFAULT'].get('scale_factor','1.0'))
-	use_ncnn           = config['DEFAULT']['use_ncnn'].lower()
+	inference_backend  = resolve_inference_backend(config['DEFAULT'])
+	inference_runtime_device = inference_device(inference_backend)
+	use_ncnn           = 'true' if inference_backend == 'ncnn' else 'false'
 	expA               = float(config['DEFAULT'].get('expA','0.5'))
 	expB               = float(config['DEFAULT'].get('expB','0.8'))
 	lum_weight         = float(config['DEFAULT'].get('lum_weight','0.7'))
@@ -336,7 +343,10 @@ def _orient_conf(model, img):
 	per the per-primary-class orientation classifier (same as BehaveAI_classify_track.py)."""
 	if img is None or img.size == 0:
 		return 0.0
-	res = model.predict(img, verbose=False)
+	predict_options = {'verbose': False}
+	if inference_runtime_device is not None:
+		predict_options['device'] = inference_runtime_device
+	res = model.predict(img, **predict_options)
 	probs = res[0].probs
 	if probs is None:
 		return 0.0
@@ -711,20 +721,21 @@ class CameraProcessor:
 	# ------------------------------------------------------------------
 
 	def _maybe_load_models(self):
+		require_backend_available(inference_backend)
 		try:
 			if len(primary_static_classes) > 0 and os.path.exists(primary_static_model_path):
 				if use_ncnn == 'true':
 					self.model_static = load_model_with_ncnn_preference(primary_static_model_path, DETECT_TASK)
 					print("Loaded primary static NCNN model")
 				else:
-					self.model_static = YOLO(primary_static_model_path)
+					self.model_static = YOLO(primary_static_model_path, task=DETECT_TASK)
 					print("Loaded primary static YOLO model")
 			if len(primary_motion_classes) > 0 and os.path.exists(primary_motion_model_path):
 				if use_ncnn == 'true':
 					self.model_motion = load_model_with_ncnn_preference(primary_motion_model_path, DETECT_TASK)
 					print("Loaded primary motion NCNN model")
 				else:
-					self.model_motion = YOLO(primary_motion_model_path)
+					self.model_motion = YOLO(primary_motion_model_path, task=DETECT_TASK)
 					print("Loaded primary motion YOLO model")
 		except Exception as e:
 			print("Primary model load failed:", e)
@@ -1169,7 +1180,10 @@ class CameraProcessor:
 				if self.classifier_enabled:
 					if primary_static_classes[0] != '0' and self.model_static is not None:
 						try:
-							results_static = self.model_static.predict(yolo_frame, conf=primary_conf_thresh, verbose=False)
+							predict_options = {'conf': primary_conf_thresh, 'verbose': False}
+							if inference_runtime_device is not None:
+								predict_options['device'] = inference_runtime_device
+							results_static = self.model_static.predict(yolo_frame, **predict_options)
 							all_detections += parse_primary_results(results_static[0], primary_static_classes, 'static',
 							                                        yolo_frame, self.ornt_static_models)
 						except Exception as e:
@@ -1177,7 +1191,10 @@ class CameraProcessor:
 
 					if primary_motion_classes[0] != '0' and self.model_motion is not None:
 						try:
-							results_motion = self.model_motion.predict(motion_image, conf=primary_conf_thresh, verbose=False)
+							predict_options = {'conf': primary_conf_thresh, 'verbose': False}
+							if inference_runtime_device is not None:
+								predict_options['device'] = inference_runtime_device
+							results_motion = self.model_motion.predict(motion_image, **predict_options)
 							all_detections += parse_primary_results(results_motion[0], primary_motion_classes, 'motion',
 							                                        motion_image, self.ornt_motion_models)
 						except Exception as e:
@@ -1234,7 +1251,10 @@ class CameraProcessor:
 						secondary_class = primary_class; secondary_conf = 1.0
 						if sec_model and crop is not None and crop.size > 0:
 							try:
-								sec_results = sec_model.predict(crop, verbose=False)
+								predict_options = {'verbose': False}
+								if inference_runtime_device is not None:
+									predict_options['device'] = inference_runtime_device
+								sec_results = sec_model.predict(crop, **predict_options)
 								if hasattr(sec_results[0], 'probs') and sec_results[0].probs is not None:
 									idx2           = sec_results[0].probs.top1
 									secondary_conf = sec_results[0].probs.top1conf.item()
